@@ -132,7 +132,7 @@ def render_live_camera_pair() -> None:
                     <span style="color:#10B981; font-weight:600;">● Ao vivo ({res_l})</span>
                 </div>
                 """)
-                st.image(rgb_l, use_container_width=True)
+                st.image(rgb_l, width="stretch")
 
             with col_r:
                 render_html(f"""
@@ -141,7 +141,7 @@ def render_live_camera_pair() -> None:
                     <span style="color:#10B981; font-weight:600;">● Ao vivo ({res_r})</span>
                 </div>
                 """)
-                st.image(rgb_r, use_container_width=True)
+                st.image(rgb_r, width="stretch")
 
         except Exception as exc:
             with col_l:
@@ -214,7 +214,7 @@ def render_measure_page() -> None:
                     <span style="color:#38BDF8; font-weight:600;">● Par capturado ({res_l})</span>
                 </div>
                 """)
-                st.image(rgb_l, use_container_width=True)
+                st.image(rgb_l, width="stretch")
 
             with col_r:
                 render_html(f"""
@@ -223,7 +223,7 @@ def render_measure_page() -> None:
                     <span style="color:#38BDF8; font-weight:600;">● Par capturado ({res_r})</span>
                 </div>
                 """)
-                st.image(rgb_r, use_container_width=True)
+                st.image(rgb_r, width="stretch")
         else:
             render_live_camera_pair()
 
@@ -234,7 +234,7 @@ def render_measure_page() -> None:
         col_act1, col_act2, col_info = st.columns([1.3, 1.3, 3])
         with col_act1:
             capture_disabled = not cam_active or (captured_pair is not None)
-            if st.button("Capturar par estéreo", use_container_width=True, type="primary", disabled=capture_disabled):
+            if st.button("Capturar par estéreo", width="stretch", type="primary", disabled=capture_disabled):
                 cam = st.session_state.get("stereo_camera")
                 if cam is not None and cam_active:
                     try:
@@ -247,7 +247,7 @@ def render_measure_page() -> None:
 
         with col_act2:
             new_meas_disabled = captured_pair is None
-            if st.button("Nova captura", use_container_width=True, disabled=new_meas_disabled):
+            if st.button("Nova captura", width="stretch", disabled=new_meas_disabled):
                 st.session_state["captured_pair"] = None
                 st.rerun()
 

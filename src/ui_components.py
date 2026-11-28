@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import html
 import textwrap
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import streamlit as st
@@ -533,7 +534,7 @@ def render_sidebar_hardware_and_params(show_advanced: bool = True) -> None:
 
         col_btn_start, col_btn_stop = st.columns(2)
         with col_btn_start:
-            if st.button("Conectar", use_container_width=True, type="primary", disabled=cam_active):
+            if st.button("Conectar", width="stretch", type="primary", disabled=cam_active):
                 from pages.medir_objeto import get_resolution_dimensions, start_cameras
                 w, h = get_resolution_dimensions(chosen_res)
                 ok, msg = start_cameras(left_val, right_val, w, h)
@@ -544,7 +545,7 @@ def render_sidebar_hardware_and_params(show_advanced: bool = True) -> None:
                     st.rerun()
 
         with col_btn_stop:
-            if st.button("Desconectar", use_container_width=True, disabled=not cam_active):
+            if st.button("Desconectar", width="stretch", disabled=not cam_active):
                 from pages.medir_objeto import stop_cameras
                 stop_cameras()
                 st.rerun()
@@ -553,6 +554,15 @@ def render_sidebar_hardware_and_params(show_advanced: bool = True) -> None:
         dot_right = "#10B981" if cam_active else "#64748B"
         txt_left = "Conectada" if cam_active else "Desconectada"
         txt_right = "Conectada" if cam_active else "Desconectada"
+
+        calib_available = False
+        if "calibration_result" in st.session_state and st.session_state["calibration_result"] is not None:
+            calib_available = True
+        elif Path("data/calibration/stereo_calibration.npz").exists():
+            calib_available = True
+
+        dot_calib = "#10B981" if calib_available else "#EF4444"
+        txt_calib = "Calibrado" if calib_available else "Indisponível"
 
         render_html(f"""
         <div style="background:{COLOR_BG_CARD}; border:1px solid {COLOR_BORDER}; border-radius:6px; padding:0.65rem 0.85rem; margin: 0.75rem 0 1rem 0; font-size:0.8rem;">
@@ -570,8 +580,8 @@ def render_sidebar_hardware_and_params(show_advanced: bool = True) -> None:
             </div>
             <div style="display:flex; justify-content:space-between; align-items:center;">
                 <span style="color:{COLOR_TEXT_MUTED};">Calibração Estéreo:</span>
-                <span style="display:flex; align-items:center; gap:5px; font-weight:600; color:{COLOR_TEXT_MUTED};">
-                    <span style="width:7px; height:7px; border-radius:50%; background:#EF4444;"></span>Indisponível
+                <span style="display:flex; align-items:center; gap:5px; font-weight:600; color:{COLOR_TEXT_MAIN if calib_available else COLOR_TEXT_MUTED};">
+                    <span style="width:7px; height:7px; border-radius:50%; background:{dot_calib};"></span>{txt_calib}
                 </span>
             </div>
         </div>
