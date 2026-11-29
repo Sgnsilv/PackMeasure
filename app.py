@@ -1,30 +1,45 @@
+"""Aplicação principal do PackMeasure — Sistema de medição 3D e recomendação de embalagens."""
+
+from __future__ import annotations
 
 import streamlit as st
 
+from src.session import ensure_app_session_state
+from src.ui_components import inject_global_styles
+
+# Configuração global de página
 st.set_page_config(
     page_title="PackMeasure",
-    page_icon="📦",
+    page_icon=":material/deployed_code:",
     layout="wide",
     initial_sidebar_state="expanded",
 )
 
-st.title("PackMeasure")
+# Injeção dos estilos CSS padronizados do tema
+inject_global_styles()
 
-st.subheader(
-    "Medição tridimensional e recomendação de embalagens"
-)
+# Inicialização idempotente do estado compartilhado e sessão física
+ensure_app_session_state()
 
-st.markdown("""
-Sistema de medição de objetos utilizando visão estéreo
-e técnicas clássicas de visão computacional.
+# Configuração de navegação multipage com ícones minimalistas Material Symbols
+pages = [
+    st.Page(
+        "pages/medir_objeto.py",
+        title="Medir objeto",
+        icon=":material/view_in_ar:",
+        default=True,
+    ),
+    st.Page(
+        "pages/calibracao.py",
+        title="Calibração",
+        icon=":material/tune:",
+    ),
+    st.Page(
+        "pages/catalogo.py",
+        title="Catálogo de embalagens",
+        icon=":material/inventory_2:",
+    ),
+]
 
-**Funcionalidades previstas:**
-
-- Aquisição de imagens estéreo.
-- Calibração de câmeras.
-- Reconstrução tridimensional.
-- Estimativa de dimensões de objetos.
-- Recomendação de embalagens dos Correios.
-""")
-
-st.info("Projeto em desenvolvimento.")
+nav = st.navigation(pages)
+nav.run()
