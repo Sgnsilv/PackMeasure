@@ -44,6 +44,10 @@ COMPONENT_SELECTION_MODES: Tuple[str, ...] = (
     "all_valid",
 )
 
+BG_COMPAT_CONFIRMED_METADATA = "confirmed_by_metadata"
+BG_COMPAT_UNKNOWN_PHYSICAL = "unknown_physical_compatibility"
+BG_COMPAT_KNOWN_INCOMPATIBLE = "known_incompatible"
+
 
 # ============================================================================
 # Exceções Customizadas
@@ -155,9 +159,13 @@ class SegmentationConfig:
 
 @dataclass
 class BackgroundCompatibilityResult:
-    """Resultado da verificação de compatibilidade entre fundo vazio e cena atual."""
+    """Resultado da verificação tri-estado de compatibilidade entre fundo vazio e cena atual."""
 
     compatible: bool
+    status: str = BG_COMPAT_UNKNOWN_PHYSICAL
+    physical_immobility_verified: bool = False
+    current_setup_id: Optional[str] = None
+    background_setup_id: Optional[str] = None
     reasons: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
     mean_abs_luma_shift: Optional[float] = None
@@ -224,17 +232,45 @@ def validate_background_compatibility(
     valid_mask_left: Optional[np.ndarray] = None,
     current_cache_key: Optional[str] = None,
     background_cache_key: Optional[str] = None,
+    current_setup_id: Optional[str] = None,
+    background_setup_id: Optional[str] = None,
+    current_calibration_fingerprint: Optional[str] = None,
+    background_calibration_fingerprint: Optional[str] = None,
 ) -> BackgroundCompatibilityResult:
-    """Valida se a imagem de fundo vazio é compatível com a captura atual."""
+    """Valida se a imagem de fundo vazio é compatível com a captura atual.
+
+    Diferencia explicitamente:
+        - ``confirmed_by_metadata``: mesma calibração/retificação e mesmo ``setup_id``
+          declarado (ainda assim sem comprovar imobilidade física das câmeras);
+        - ``unknown_physical_compatibility``: sem incompatibilidade conhecida, porém
+          faltam metadados de sessão física (ex.: capturas offline legadas);
+        - ``known_incompatible``: divergência explícita de resolução, retificação,
+          calibração ou sessão física (``setup_id``).
+    """
     reasons: List[str] = []
     warnings: List[str] = []
+
+    cur_sid = current_setup_id.strip() if isinstance(current_setup_id, str) else current_setup_id
+    bg_sid = background_setup_id.strip() if isinstance(background_setup_id, str) else background_setup_id
+    if cur_sid == "":
+        cur_sid = None
+    if bg_sid == "":
+        bg_sid = None
 
     if current_left_rectified is None or current_left_rectified.size == 0:
         reasons.append("Imagem atual esquerda retificada vazia ou nula.")
     if background_left_rectified is None or background_left_rectified.size == 0:
         reasons.append("Imagem de fundo vazio retificada vazia ou nula.")
     if reasons:
-        return BackgroundCompatibilityResult(compatible=False, reasons=reasons, warnings=warnings)
+        return BackgroundCompatibilityResult(
+            compatible=False,
+            status=BG_COMPAT_KNOWN_INCOMPATIBLE,
+            physical_immobility_verified=False,
+            current_setup_id=cur_sid,
+            background_setup_id=bg_sid,
+            reasons=reasons,
+            warnings=warnings,
+        )
 
     if current_left_rectified.shape[:2] != background_left_rectified.shape[:2]:
         reasons.append(
@@ -252,8 +288,30 @@ def validate_background_compatibility(
             "(calibração ou parâmetros de retificação incompatíveis)."
         )
 
+    if (
+        current_calibration_fingerprint is not None
+        and background_calibration_fingerprint is not None
+        and current_calibration_fingerprint != background_calibration_fingerprint
+    ):
+        reasons.append(
+            "Calibração estéreo associada ao fundo vazio diverge da calibração atual."
+        )
+
+    if cur_sid is not None and bg_sid is not None and cur_sid != bg_sid:
+        reasons.append(
+            f"Sessão física do fundo vazio ('{bg_sid}') diverge da sessão atual ('{cur_sid}')."
+        )
+
     if reasons:
-        return BackgroundCompatibilityResult(compatible=False, reasons=reasons, warnings=warnings)
+        return BackgroundCompatibilityResult(
+            compatible=False,
+            status=BG_COMPAT_KNOWN_INCOMPATIBLE,
+            physical_immobility_verified=False,
+            current_setup_id=cur_sid,
+            background_setup_id=bg_sid,
+            reasons=reasons,
+            warnings=warnings,
+        )
 
     cur_gray = cv2.cvtColor(_to_bgr(current_left_rectified, "current"), cv2.COLOR_BGR2GRAY).astype(np.float32)
     bg_gray = cv2.cvtColor(_to_bgr(background_left_rectified, "background"), cv2.COLOR_BGR2GRAY).astype(np.float32)
@@ -264,13 +322,29 @@ def validate_background_compatibility(
             reasons.append(
                 f"valid_mask_left ({vm.shape}) incompatível com imagem ({cur_gray.shape})."
             )
-            return BackgroundCompatibilityResult(compatible=False, reasons=reasons, warnings=warnings)
+            return BackgroundCompatibilityResult(
+                compatible=False,
+                status=BG_COMPAT_KNOWN_INCOMPATIBLE,
+                physical_immobility_verified=False,
+                current_setup_id=cur_sid,
+                background_setup_id=bg_sid,
+                reasons=reasons,
+                warnings=warnings,
+            )
     else:
         vm = np.ones(cur_gray.shape, dtype=bool)
 
     if np.count_nonzero(vm) == 0:
         reasons.append("Nenhum pixel válido na região retificada para comparar fundo.")
-        return BackgroundCompatibilityResult(compatible=False, reasons=reasons, warnings=warnings)
+        return BackgroundCompatibilityResult(
+            compatible=False,
+            status=BG_COMPAT_KNOWN_INCOMPATIBLE,
+            physical_immobility_verified=False,
+            current_setup_id=cur_sid,
+            background_setup_id=bg_sid,
+            reasons=reasons,
+            warnings=warnings,
+        )
 
     luma_shift = float(abs(np.median(cur_gray[vm]) - np.median(bg_gray[vm])))
     if luma_shift > 25.0:
@@ -279,8 +353,25 @@ def validate_background_compatibility(
             "variações de iluminação podem gerar falsos positivos."
         )
 
+    if cur_sid is not None and bg_sid is not None:
+        status = BG_COMPAT_CONFIRMED_METADATA
+        warnings.append(
+            "Compatibilidade do fundo confirmada por metadados de sessão e retificação; "
+            "igualdade de chaves não comprova que as câmeras permaneceram fisicamente fixas."
+        )
+    else:
+        status = BG_COMPAT_UNKNOWN_PHYSICAL
+        warnings.append(
+            "Captura de fundo sem metadados completos de sessão física (compatibilidade física "
+            "desconhecida). Igualdade de chaves de retificação não prova câmeras imóveis."
+        )
+
     return BackgroundCompatibilityResult(
         compatible=True,
+        status=status,
+        physical_immobility_verified=False,
+        current_setup_id=cur_sid,
+        background_setup_id=bg_sid,
         reasons=[],
         warnings=warnings,
         mean_abs_luma_shift=luma_shift,
@@ -512,6 +603,10 @@ def segment_object(
     background_left_rectified: Optional[np.ndarray] = None,
     current_rectification_key: Optional[str] = None,
     background_rectification_key: Optional[str] = None,
+    current_setup_id: Optional[str] = None,
+    background_setup_id: Optional[str] = None,
+    current_calibration_fingerprint: Optional[str] = None,
+    background_calibration_fingerprint: Optional[str] = None,
 ) -> SegmentationResult:
     """Segmenta o objeto na imagem esquerda retificada separando máscara visual e profundidade."""
     cfg = config if config is not None else SegmentationConfig()
@@ -561,6 +656,10 @@ def segment_object(
             valid_mask_left=vm_left,
             current_cache_key=current_rectification_key,
             background_cache_key=background_rectification_key,
+            current_setup_id=current_setup_id,
+            background_setup_id=background_setup_id,
+            current_calibration_fingerprint=current_calibration_fingerprint,
+            background_calibration_fingerprint=background_calibration_fingerprint,
         )
         if not bg_compat.compatible:
             raise BackgroundCompatibilityError(" ; ".join(bg_compat.reasons))

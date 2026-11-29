@@ -2,8 +2,10 @@
 
 Integra os módulos ``src.segmentation``, ``src.plane`` e ``src.pointcloud``
 sem duplicar a reprojeção pela matriz ``Q`` (reutilizando ``DepthResult``),
-sem preencher disparidades ausentes e sem classificar a reconstrução como
-dimensionalmente precisa antes da validação física da Issue #8.
+sem preencher disparidades ausentes, validando incondicionalmente o fundo vazio
+(inclusive quando usado apenas pelo RANSAC) e emitindo elegibilidade estruturada
+para medição automática sem confundir elegibilidade algorítmica com precisão
+dimensional validada fisicamente (Issue #8).
 """
 
 from __future__ import annotations
@@ -12,7 +14,7 @@ import logging
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -22,12 +24,17 @@ from src.depth import DepthResult
 from src.plane import (
     PLANE_REFERENCE_DEFAULT_PATH,
     ChessboardPlaneConfig,
+    IncompatiblePlaneReferenceError,
+    PlaneCompatibilityResult,
     PlaneEstimationError,
     PlaneEstimationResult,
     RansacPlaneConfig,
+    compute_calibration_fingerprint,
     estimate_plane_from_chessboard_pair,
     estimate_plane_ransac,
     load_and_validate_plane_reference,
+    load_plane_reference,
+    validate_plane_reference_compatibility,
 )
 from src.pointcloud import (
     PointCloud,
@@ -40,9 +47,13 @@ from src.pointcloud import (
 )
 from src.rectification import RectificationResult
 from src.segmentation import (
+    BG_COMPAT_KNOWN_INCOMPATIBLE,
+    BG_COMPAT_UNKNOWN_PHYSICAL,
+    BackgroundCompatibilityResult,
     SegmentationConfig,
     SegmentationResult,
     segment_object,
+    validate_background_compatibility,
 )
 
 logger = logging.getLogger(__name__)
@@ -52,6 +63,12 @@ PLANE_METHODS: Tuple[str, ...] = ("chessboard", "ransac", "saved_reference", "no
 DEFAULT_VALIDATION_DISCLAIMER = (
     "Reconstrução 3D concluída sem validação dimensional física. "
     "A precisão métrica definitiva depende da recalibração e validação física (Issue #8)."
+)
+
+DEFAULT_ELIGIBILITY_DISCLAIMER = (
+    "Elegibilidade algorítmica indica apenas que a segmentação, o plano de apoio e a "
+    "nuvem 3D atendem aos pré-requisitos computacionais para medição. Ela NÃO equivale "
+    "a precisão dimensional validada fisicamente, que ocorrerá exclusivamente na Issue #8."
 )
 
 
@@ -73,7 +90,7 @@ class ReconstructionConfigError(ReconstructionError):
 
 
 # ============================================================================
-# Modelos de Dados e Configuração
+# Modelos de Dados, Configuração e Elegibilidade
 # ============================================================================
 
 
@@ -110,6 +127,19 @@ class ReconstructionConfig:
 
 
 @dataclass
+class MeasurementEligibility:
+    """Indicador estruturado de elegibilidade algorítmica para medição automática."""
+
+    eligible: bool
+    status: str  # "eligible_algorithmic" | "blocked"
+    blocking_codes: List[str] = field(default_factory=list)
+    blocking_reasons: List[str] = field(default_factory=list)
+    advisory_warnings: List[str] = field(default_factory=list)
+    dimensional_accuracy_validated: bool = False
+    disclaimer: str = DEFAULT_ELIGIBILITY_DISCLAIMER
+
+
+@dataclass
 class ReconstructionQuality:
     """Indicadores consolidados de qualidade da segmentação, plano e nuvem 3D."""
 
@@ -134,6 +164,10 @@ class ReconstructionQuality:
     warnings: List[str] = field(default_factory=list)
     dimensional_accuracy_validated: bool = False
     validation_disclaimer: str = DEFAULT_VALIDATION_DISCLAIMER
+    eligible_for_measurement: bool = False
+    eligibility_status: str = "blocked"
+    blocking_reasons: List[str] = field(default_factory=list)
+    background_compatibility_status: Optional[str] = None
 
 
 @dataclass
@@ -148,11 +182,148 @@ class ReconstructionResult:
     object_cloud_filtered: PointCloud
     quality: ReconstructionQuality
     total_time_ms: float
+    eligibility: MeasurementEligibility = field(
+        default_factory=lambda: MeasurementEligibility(eligible=False, status="blocked")
+    )
+    background_compatibility: Optional[BackgroundCompatibilityResult] = None
+    plane_compatibility: Optional[PlaneCompatibilityResult] = None
 
 
 # ============================================================================
-# Orquestração do Pipeline
+# Avaliação de Elegibilidade e Compatibilidade
 # ============================================================================
+
+
+def evaluate_measurement_eligibility(
+    seg_result: SegmentationResult,
+    plane_result: PlaneEstimationResult,
+    object_cloud_filtered: PointCloud,
+    config: ReconstructionConfig,
+    background_compatibility: Optional[BackgroundCompatibilityResult] = None,
+    plane_compatibility: Optional[PlaneCompatibilityResult] = None,
+    known_incompatibilities: Optional[Sequence[str]] = None,
+    advisory_warnings: Optional[Sequence[str]] = None,
+) -> MeasurementEligibility:
+    """Avalia se a reconstrução está algoritmicamente elegível para medição (Issue #5)."""
+    blocking_codes: List[str] = []
+    blocking_reasons: List[str] = []
+    advisories: List[str] = list(advisory_warnings) if advisory_warnings else []
+
+    def _block(code: str, reason: str) -> None:
+        if code not in blocking_codes:
+            blocking_codes.append(code)
+        blocking_reasons.append(reason)
+
+    # 1. Plano de apoio válido e confirmado como referência física da mesa
+    if not plane_result.success or plane_result.plane is None:
+        reason = plane_result.failure_reason or "Plano de apoio indisponível."
+        _block("no_valid_support_plane", f"Ausência de plano de apoio válido: {reason}")
+    elif not plane_result.is_physical_table_reference:
+        _block(
+            "unconfirmed_diagnostic_plane",
+            "Plano estimado não foi confirmado como superfície física da mesa da montagem "
+            "(uso apenas diagnóstico).",
+        )
+
+    # 2. Máscara visual e ambiguidade da segmentação
+    if seg_result.visual_area_px <= 0:
+        _block("empty_visual_mask", "Máscara visual do objeto está vazia (0 px).")
+
+    if seg_result.is_ambiguous:
+        _block(
+            "ambiguous_segmentation",
+            "Segmentação ambígua não resolvida (múltiplas componentes competitivas detectadas).",
+        )
+
+    # 3. Nuvem final e cobertura crítica de profundidade
+    min_pts = int(config.min_recommended_points)
+    if object_cloud_filtered.size <= 0:
+        _block("empty_or_insufficient_cloud", "Nuvem 3D final do objeto está vazia (0 pontos).")
+    elif object_cloud_filtered.size < min_pts:
+        _block(
+            "empty_or_insufficient_cloud",
+            f"Nuvem 3D final insuficiente ({object_cloud_filtered.size} pts < mínimo configurado {min_pts} pts).",
+        )
+
+    cov_pct = (
+        float(seg_result.depth_coverage_pct)
+        if seg_result.depth_coverage_pct is not None
+        else 0.0
+    )
+    if seg_result.visual_area_px > 0 and cov_pct < float(config.critical_coverage_warning_pct):
+        _block(
+            "critically_low_depth_coverage",
+            f"Cobertura de profundidade criticamente baixa no objeto ({cov_pct:.1f}% < "
+            f"{config.critical_coverage_warning_pct:.1f}%).",
+        )
+
+    # 4. Incompatibilidades geométricas conhecidas
+    if background_compatibility is not None:
+        if background_compatibility.status == BG_COMPAT_KNOWN_INCOMPATIBLE or not background_compatibility.compatible:
+            detail = " ; ".join(background_compatibility.reasons) or "fundo incompatível"
+            _block("known_geometric_incompatibility", f"Incompatibilidade geométrica do fundo: {detail}")
+        elif background_compatibility.status == BG_COMPAT_UNKNOWN_PHYSICAL:
+            advisories.append(
+                "Fundo offline sem metadados completos de sessão (compatibilidade física desconhecida)."
+            )
+
+    if plane_compatibility is not None and not plane_compatibility.compatible:
+        detail = " ; ".join(plane_compatibility.reasons) or "referência de plano incompatível"
+        _block("known_geometric_incompatibility", f"Incompatibilidade da referência de plano: {detail}")
+
+    if known_incompatibilities:
+        for inc in known_incompatibilities:
+            if inc and str(inc).strip():
+                _block("known_geometric_incompatibility", str(inc).strip())
+
+    eligible = len(blocking_codes) == 0
+    return MeasurementEligibility(
+        eligible=eligible,
+        status="eligible_algorithmic" if eligible else "blocked",
+        blocking_codes=blocking_codes,
+        blocking_reasons=blocking_reasons,
+        advisory_warnings=advisories,
+        dimensional_accuracy_validated=False,
+        disclaimer=DEFAULT_ELIGIBILITY_DISCLAIMER,
+    )
+
+
+def _build_empty_segmentation_on_bg_incompatibility(
+    rect_result: RectificationResult,
+    depth_result: DepthResult,
+    cfg: SegmentationConfig,
+    bg_compat: BackgroundCompatibilityResult,
+) -> SegmentationResult:
+    """Constrói ``SegmentationResult`` vazio preservando diagnóstico quando fundo é incompatível."""
+    h, w = rect_result.left_rectified.shape[:2]
+    vm = rect_result.valid_mask_left.astype(bool)
+    dm = depth_result.valid_mask.astype(bool).copy()
+    empty = np.zeros((h, w), dtype=bool)
+    warnings = list(bg_compat.warnings)
+    warnings.append(
+        "Segmentação por subtração de fundo bloqueada por incompatibilidade geométrica/sessão: "
+        + (" ; ".join(bg_compat.reasons) or "fundo incompatível.")
+    )
+    return SegmentationResult(
+        strategy_used=cfg.strategy,
+        visual_mask=empty,
+        depth_valid_mask=dm,
+        object_depth_mask=empty.copy(),
+        raw_foreground_mask=empty.copy(),
+        diff_or_score_map=None,
+        roi_xywh=cfg.roi_xywh,
+        components=[],
+        selected_component_labels=[],
+        visual_area_px=0,
+        valid_image_area_px=max(1, int(np.count_nonzero(vm))),
+        visual_area_pct_valid=0.0,
+        depth_valid_pixels_in_object=0,
+        depth_coverage_pct=0.0,
+        is_ambiguous=False,
+        warnings=warnings,
+        background_compatibility=bg_compat,
+        compute_time_ms=0.0,
+    )
 
 
 def _resolve_plane_estimation(
@@ -163,76 +334,144 @@ def _resolve_plane_estimation(
     rect_result: RectificationResult,
     calibration: Optional[StereoCalibrationResult],
     background_cloud: Optional[PointCloud],
+    background_provided: bool,
+    bg_compat: Optional[BackgroundCompatibilityResult],
     chessboard_pair: Optional[StereoPair],
     saved_plane_path: Union[str, Path],
     expected_setup_id: Optional[str],
+    require_physical_table_reference: bool,
     precomputed_plane_result: Optional[PlaneEstimationResult],
-) -> PlaneEstimationResult:
-    """Resolve a estimação do plano de apoio conforme a estratégia escolhida."""
+) -> Tuple[PlaneEstimationResult, Optional[PlaneCompatibilityResult]]:
+    """Resolve a estimação do plano de apoio e sua compatibilidade."""
     if precomputed_plane_result is not None:
-        return precomputed_plane_result
+        return precomputed_plane_result, None
 
     method = cfg.plane_method
     if method == "none":
-        return PlaneEstimationResult(
-            success=False,
-            method="none",
-            source_description="desativado",
-            quality_status="unavailable",
-            failure_reason="Estimação de plano desativada pelo usuário.",
+        return (
+            PlaneEstimationResult(
+                success=False,
+                method="none",
+                source_description="desativado",
+                quality_status="unavailable",
+                failure_reason="Estimação de plano desativada pelo usuário.",
+            ),
+            None,
         )
 
     if method == "chessboard":
         if chessboard_pair is None or calibration is None:
-            return PlaneEstimationResult(
-                success=False,
-                method="chessboard",
-                quality_status="unavailable",
-                failure_reason=(
-                    "Estratégia 'chessboard' exige captura do tabuleiro apoiado na mesa "
-                    "e calibração estéreo carregada."
+            return (
+                PlaneEstimationResult(
+                    success=False,
+                    method="chessboard",
+                    quality_status="unavailable",
+                    failure_reason=(
+                        "Estratégia 'chessboard' exige captura do tabuleiro apoiado na mesa "
+                        "e calibração estéreo carregada."
+                    ),
                 ),
+                None,
             )
-        return estimate_plane_from_chessboard_pair(
-            pair=chessboard_pair,
-            calibration=calibration,
-            maps=rect_result.maps,
-            config=cfg.chessboard_plane,
-            source_pair_id="chessboard_plane_pair",
+        return (
+            estimate_plane_from_chessboard_pair(
+                pair=chessboard_pair,
+                calibration=calibration,
+                maps=rect_result.maps,
+                config=cfg.chessboard_plane,
+                source_pair_id="chessboard_plane_pair",
+            ),
+            None,
         )
 
     if method == "saved_reference":
         if calibration is None:
-            return PlaneEstimationResult(
-                success=False,
-                method="saved_reference",
-                quality_status="unavailable",
-                failure_reason="Carregamento de referência salva exige calibração estéreo ativa.",
+            return (
+                PlaneEstimationResult(
+                    success=False,
+                    method="saved_reference",
+                    quality_status="unavailable",
+                    failure_reason="Carregamento de referência salva exige calibração estéreo ativa.",
+                ),
+                None,
             )
         try:
-            plane_res, _ = load_and_validate_plane_reference(
+            plane_res, compat = load_and_validate_plane_reference(
                 calibration=calibration,
                 maps=rect_result.maps,
                 filepath=saved_plane_path,
                 expected_setup_id=expected_setup_id,
+                require_physical_table_reference=require_physical_table_reference,
             )
-            return plane_res
+            return plane_res, compat
+        except IncompatiblePlaneReferenceError as exc:
+            try:
+                ref = load_plane_reference(saved_plane_path)
+                compat = validate_plane_reference_compatibility(
+                    reference=ref,
+                    calibration=calibration,
+                    maps=rect_result.maps,
+                    expected_setup_id=expected_setup_id,
+                    require_physical_table_reference=require_physical_table_reference,
+                )
+            except Exception:
+                compat = None
+            return (
+                PlaneEstimationResult(
+                    success=False,
+                    method="saved_reference",
+                    quality_status="unavailable",
+                    failure_reason=str(exc),
+                ),
+                compat,
+            )
         except PlaneEstimationError as exc:
-            return PlaneEstimationResult(
-                success=False,
-                method="saved_reference",
-                quality_status="unavailable",
-                failure_reason=str(exc),
+            return (
+                PlaneEstimationResult(
+                    success=False,
+                    method="saved_reference",
+                    quality_status="unavailable",
+                    failure_reason=str(exc),
+                ),
+                None,
             )
 
-    # Estratégia alternativa: RANSAC
-    return estimate_plane_ransac(
+    # Estratégia alternativa: RANSAC (recusa explicitamente se fundo fornecido for incompatível)
+    if (
+        background_provided
+        and bg_compat is not None
+        and (bg_compat.status == BG_COMPAT_KNOWN_INCOMPATIBLE or not bg_compat.compatible)
+    ):
+        reason = " ; ".join(bg_compat.reasons) or "Captura de fundo incompatível."
+        return (
+            PlaneEstimationResult(
+                success=False,
+                method="ransac",
+                source_description="background_cloud (incompativel)",
+                quality_status="unavailable",
+                warnings=list(bg_compat.warnings),
+                failure_reason=f"Fundo vazio rejeitado para RANSAC: {reason}",
+            ),
+            None,
+        )
+
+    ransac_res = estimate_plane_ransac(
         scene_cloud=scene_cloud,
         object_mask=seg_result.visual_mask,
         background_cloud=background_cloud,
         object_cloud=object_cloud_raw,
         config=cfg.ransac_plane,
     )
+    if bg_compat is not None and bg_compat.warnings:
+        for w_msg in bg_compat.warnings:
+            if w_msg not in ransac_res.warnings:
+                ransac_res.warnings.append(w_msg)
+    return ransac_res, None
+
+
+# ============================================================================
+# Orquestração Principal
+# ============================================================================
 
 
 def run_reconstruction_pipeline(
@@ -246,35 +485,91 @@ def run_reconstruction_pipeline(
     saved_plane_path: Union[str, Path] = PLANE_REFERENCE_DEFAULT_PATH,
     expected_setup_id: Optional[str] = None,
     precomputed_plane_result: Optional[PlaneEstimationResult] = None,
+    current_setup_id: Optional[str] = None,
+    background_setup_id: Optional[str] = None,
+    background_calibration_fingerprint: Optional[str] = None,
+    known_incompatibilities: Optional[Sequence[str]] = None,
+    require_physical_table_reference: bool = True,
 ) -> ReconstructionResult:
-    """Executa segmentação 2D, reconstrução de nuvem 3D, plano de apoio e filtragem."""
+    """Executa segmentação 2D, validação do fundo, plano de apoio, filtragem 3D e elegibilidade."""
     cfg = config if config is not None else ReconstructionConfig()
     cfg.validate()
 
     t0 = time.perf_counter()
 
-    # 1. Segmentação 2D (separada da máscara de profundidade válida)
-    bg_left = (
-        background_rect_result.left_rectified
-        if background_rect_result is not None
+    eff_setup_id = expected_setup_id if expected_setup_id is not None else current_setup_id
+    cur_calib_fp = (
+        compute_calibration_fingerprint(calibration)
+        if calibration is not None
         else None
-    )
-    bg_key = (
-        background_rect_result.maps.cache_key
-        if background_rect_result is not None
-        else None
-    )
-    seg_result = segment_object(
-        left_rectified=rect_result.left_rectified,
-        config=cfg.segmentation,
-        valid_mask_left=rect_result.valid_mask_left,
-        depth_valid_mask=depth_result.valid_mask,
-        background_left_rectified=bg_left,
-        current_rectification_key=rect_result.maps.cache_key,
-        background_rectification_key=bg_key,
     )
 
-    # 2. Construção das nuvens (cena completa e objeto) sem duplicar matriz Q
+    # 1. Validação incondicional do fundo vazio quando fornecido (inclusive só para RANSAC)
+    bg_compat: Optional[BackgroundCompatibilityResult] = None
+    background_provided = background_rect_result is not None
+    if background_rect_result is not None:
+        bg_compat = validate_background_compatibility(
+            current_left_rectified=rect_result.left_rectified,
+            background_left_rectified=background_rect_result.left_rectified,
+            valid_mask_left=rect_result.valid_mask_left,
+            current_cache_key=rect_result.maps.cache_key,
+            background_cache_key=background_rect_result.maps.cache_key,
+            current_setup_id=current_setup_id,
+            background_setup_id=background_setup_id,
+            current_calibration_fingerprint=cur_calib_fp,
+            background_calibration_fingerprint=background_calibration_fingerprint,
+        )
+        if (
+            background_depth_result is not None
+            and background_depth_result.points_3d_m.shape[:2] != rect_result.left_rectified.shape[:2]
+        ):
+            bg_compat.compatible = False
+            bg_compat.status = BG_COMPAT_KNOWN_INCOMPATIBLE
+            bg_compat.reasons.append(
+                f"Mapa de profundidade do fundo ({background_depth_result.points_3d_m.shape[:2]}) "
+                f"tem resolução distinta da cena atual ({rect_result.left_rectified.shape[:2]})."
+            )
+
+    # 2. Segmentação 2D (separada da máscara de profundidade válida)
+    if (
+        cfg.segmentation.strategy == "background_subtraction"
+        and bg_compat is not None
+        and (bg_compat.status == BG_COMPAT_KNOWN_INCOMPATIBLE or not bg_compat.compatible)
+    ):
+        seg_result = _build_empty_segmentation_on_bg_incompatibility(
+            rect_result=rect_result,
+            depth_result=depth_result,
+            cfg=cfg.segmentation,
+            bg_compat=bg_compat,
+        )
+    else:
+        bg_left = (
+            background_rect_result.left_rectified
+            if background_rect_result is not None
+            else None
+        )
+        bg_key = (
+            background_rect_result.maps.cache_key
+            if background_rect_result is not None
+            else None
+        )
+        seg_result = segment_object(
+            left_rectified=rect_result.left_rectified,
+            config=cfg.segmentation,
+            valid_mask_left=rect_result.valid_mask_left,
+            depth_valid_mask=depth_result.valid_mask,
+            background_left_rectified=bg_left,
+            current_rectification_key=rect_result.maps.cache_key,
+            background_rectification_key=bg_key,
+            current_setup_id=current_setup_id,
+            background_setup_id=background_setup_id,
+            current_calibration_fingerprint=cur_calib_fp,
+            background_calibration_fingerprint=background_calibration_fingerprint,
+        )
+        if bg_compat is None and seg_result.background_compatibility is not None:
+            bg_compat = seg_result.background_compatibility
+
+    # 3. Construção das nuvens (cena completa e objeto) sem duplicar matriz Q
     scene_cloud, object_cloud_raw = build_scene_and_object_clouds(
         depth_result=depth_result,
         left_rectified=rect_result.left_rectified,
@@ -283,7 +578,12 @@ def run_reconstruction_pipeline(
     )
 
     bg_cloud: Optional[PointCloud] = None
-    if background_rect_result is not None and background_depth_result is not None:
+    if (
+        background_rect_result is not None
+        and background_depth_result is not None
+        and bg_compat is not None
+        and bg_compat.compatible
+    ):
         bg_cloud = build_point_cloud(
             depth_result=background_depth_result,
             left_rectified=background_rect_result.left_rectified,
@@ -291,8 +591,8 @@ def run_reconstruction_pipeline(
             mask=None,
         )
 
-    # 3. Estimação do plano de apoio
-    plane_result = _resolve_plane_estimation(
+    # 4. Estimação do plano de apoio
+    plane_result, plane_compat = _resolve_plane_estimation(
         cfg=cfg,
         scene_cloud=scene_cloud,
         object_cloud_raw=object_cloud_raw,
@@ -300,13 +600,16 @@ def run_reconstruction_pipeline(
         rect_result=rect_result,
         calibration=calibration,
         background_cloud=bg_cloud,
+        background_provided=background_provided,
+        bg_compat=bg_compat,
         chessboard_pair=chessboard_pair,
         saved_plane_path=saved_plane_path,
-        expected_setup_id=expected_setup_id,
+        expected_setup_id=eff_setup_id,
+        require_physical_table_reference=require_physical_table_reference,
         precomputed_plane_result=precomputed_plane_result,
     )
 
-    # 4. Filtragem da nuvem do objeto
+    # 5. Filtragem da nuvem do objeto
     filter_cfg = cfg.filtering
     if filter_cfg.bounds is None:
         filter_cfg = PointCloudFilterConfig(
@@ -335,9 +638,15 @@ def run_reconstruction_pipeline(
     )
     object_cloud_filtered = filter_result.filtered_cloud
 
-    # 5. Consolidação de indicadores de qualidade e avisos
+    # 6. Consolidação de indicadores de qualidade, avisos e elegibilidade
     warnings: List[str] = list(seg_result.warnings)
-    warnings.extend(plane_result.warnings)
+    for pw in plane_result.warnings:
+        if pw not in warnings:
+            warnings.append(pw)
+    if bg_compat is not None:
+        for bw in bg_compat.warnings:
+            if bw not in warnings:
+                warnings.append(bw)
 
     if not plane_result.success and cfg.plane_method != "none":
         warnings.append(
@@ -369,6 +678,17 @@ def run_reconstruction_pipeline(
             f"Nuvem final filtrada possui apenas {object_cloud_filtered.size} pontos "
             f"(< mínimo recomendado {cfg.min_recommended_points})."
         )
+
+    eligibility = evaluate_measurement_eligibility(
+        seg_result=seg_result,
+        plane_result=plane_result,
+        object_cloud_filtered=object_cloud_filtered,
+        config=cfg,
+        background_compatibility=bg_compat,
+        plane_compatibility=plane_compat,
+        known_incompatibilities=known_incompatibilities,
+        advisory_warnings=warnings,
+    )
 
     initial_cnt = object_cloud_raw.size
     final_cnt = object_cloud_filtered.size
@@ -403,6 +723,10 @@ def run_reconstruction_pipeline(
         warnings=warnings,
         dimensional_accuracy_validated=False,
         validation_disclaimer=DEFAULT_VALIDATION_DISCLAIMER,
+        eligible_for_measurement=eligibility.eligible,
+        eligibility_status=eligibility.status,
+        blocking_reasons=list(eligibility.blocking_reasons),
+        background_compatibility_status=bg_compat.status if bg_compat is not None else None,
     )
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -415,4 +739,7 @@ def run_reconstruction_pipeline(
         object_cloud_filtered=object_cloud_filtered,
         quality=quality,
         total_time_ms=elapsed_ms,
+        eligibility=eligibility,
+        background_compatibility=bg_compat,
+        plane_compatibility=plane_compat,
     )

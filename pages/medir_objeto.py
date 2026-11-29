@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import html
+import json
 import logging
+import re
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -36,9 +38,12 @@ from src.packaging import (
 )
 from src.plane import (
     PLANE_REFERENCE_DEFAULT_PATH,
+    PLANE_REFERENCE_USAGE_PHYSICAL,
     ChessboardPlaneConfig,
     RansacPlaneConfig,
     create_plane_reference,
+    invalidate_plane_reference,
+    load_plane_reference,
     save_plane_reference,
 )
 from src.pointcloud import (
@@ -203,6 +208,36 @@ def _load_offline_stereo_pair(source_dir: Path, pair_id: str) -> Optional[Stereo
     return StereoPair(left=img_l, right=img_r)
 
 
+def _load_optional_pair_session_metadata(
+    source_dir: Path,
+    pair_id: str,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Lê metadados opcionais de sessão (``<pair_id>_meta.json``) sem alterar capturas."""
+    meta_path = source_dir / f"{pair_id}_meta.json"
+    if not meta_path.exists():
+        return None, None
+    try:
+        with meta_path.open("r", encoding="utf-8") as fh:
+            payload = json.load(fh)
+        setup_id = payload.get("setup_id")
+        calib_fp = payload.get("calibration_fingerprint")
+        return (
+            str(setup_id).strip() if setup_id else None,
+            str(calib_fp).strip() if calib_fp else None,
+        )
+    except Exception:
+        return None, None
+
+
+def _rotate_setup_id(current_setup_id: str) -> str:
+    """Gera novo identificador de sessão após invalidação explícita da montagem."""
+    base = (current_setup_id or "sessao_montagem").strip() or "sessao_montagem"
+    match = re.match(r"^(.*)_rev(\d+)$", base)
+    if match:
+        return f"{match.group(1)}_rev{int(match.group(2)) + 1}"
+    return f"{base}_rev2"
+
+
 # ============================================================================
 # Feed de Câmeras Não Bloqueante (Fragment)
 # ============================================================================
@@ -278,9 +313,66 @@ def render_live_camera_pair() -> None:
 def _render_issue4_controls(
     img_width: int,
     img_height: int,
-) -> Tuple[ReconstructionConfig, Optional[StereoPair], Optional[StereoPair], bool, int]:
-    """Renderiza controles de segmentação, plano de apoio e filtragem 3D."""
+) -> Tuple[
+    ReconstructionConfig,
+    Optional[StereoPair],
+    Optional[str],
+    Optional[str],
+    Optional[StereoPair],
+    bool,
+    str,
+    int,
+]:
+    """Renderiza controles de sessão física, segmentação, plano de apoio e filtragem 3D."""
     st.markdown("#### Segmentação e Reconstrução 3D (Issue #4)")
+
+    if "active_setup_id" not in st.session_state:
+        st.session_state["active_setup_id"] = "sessao_provisoria_expB"
+    if "rec_setup_id_input" not in st.session_state:
+        st.session_state["rec_setup_id_input"] = st.session_state["active_setup_id"]
+
+    if st.session_state.get("rec_invalidation_notice"):
+        st.info(st.session_state.pop("rec_invalidation_notice"))
+
+    col_sid, col_inv = st.columns([2.2, 1.5])
+    with col_sid:
+        active_setup_id = st.text_input(
+            "Sessão física da montagem (setup_id):",
+            key="rec_setup_id_input",
+            help="Identificador declarado da sessão física atual da bancada. Alterar ou invalidar bloqueia referências de sessões anteriores.",
+        ).strip()
+        st.session_state["active_setup_id"] = active_setup_id
+    with col_inv:
+        st.markdown("<div style='height: 27px;'></div>", unsafe_allow_html=True)
+        if st.button(
+            "Invalidar referências (câmera movida / bancada remontada)",
+            width="stretch",
+            key="rec_invalidate_refs_btn",
+        ):
+            new_sid = _rotate_setup_id(active_setup_id)
+            inv_msg = f"Sessão rotacionada para `{new_sid}`."
+            if PLANE_REFERENCE_DEFAULT_PATH.exists():
+                try:
+                    invalidate_plane_reference(
+                        PLANE_REFERENCE_DEFAULT_PATH,
+                        reason=f"Invalidação explícita pelo usuário a partir da sessão '{active_setup_id}'.",
+                    )
+                    inv_msg = (
+                        f"Referência salva em `{PLANE_REFERENCE_DEFAULT_PATH}` marcada como invalidada "
+                        f"e sessão atualizada para `{new_sid}`."
+                    )
+                except Exception as exc:
+                    inv_msg = f"Sessão atualizada para `{new_sid}` (aviso ao invalidar arquivo: {exc})."
+            st.session_state["active_setup_id"] = new_sid
+            st.session_state["rec_setup_id_input"] = new_sid
+            st.session_state["rec_invalidation_notice"] = inv_msg
+            st.rerun()
+
+    st.caption(
+        "Nota de segurança: `setup_id` e assinaturas de calibração registram apenas a identidade declarada da sessão "
+        "e **não** detectam automaticamente movimentações físicas das câmeras."
+    )
+
     col_seg, col_plane = st.columns(2)
 
     seg_label_map = {
@@ -314,8 +406,11 @@ def _render_issue4_controls(
         plane_method = plane_label_map[plane_label]
 
     bg_pair: Optional[StereoPair] = None
+    bg_setup_id: Optional[str] = None
+    bg_calib_fp: Optional[str] = None
     chessboard_pair: Optional[StereoPair] = None
     save_plane_clicked = False
+    confirm_on_table = False
 
     use_bg_for_ransac = False
     if plane_method == "ransac" and seg_strategy != "background_subtraction":
@@ -347,23 +442,35 @@ def _render_issue4_controls(
             )
         if bg_ids:
             bg_pair = _load_offline_stereo_pair(bg_dir, chosen_bg_id)
+            bg_setup_id, bg_calib_fp = _load_optional_pair_session_metadata(bg_dir, chosen_bg_id)
+            if bg_setup_id is None:
+                st.caption(
+                    f"Fundo `{chosen_bg_id}`: captura offline sem metadados de sessão (`setup_id`) — "
+                    "compatibilidade física desconhecida."
+                )
+            else:
+                st.caption(f"Fundo `{chosen_bg_id}` vinculado à sessão `{bg_setup_id}`.")
 
     board_thickness_mm = 0.0
     if plane_method == "chessboard":
-        c_cb1, c_cb2, c_cb3, c_cb4 = st.columns([1.2, 2.0, 1.0, 1.2])
+        c_cb1, c_cb2, c_cb3, c_cb4 = st.columns([1.4, 1.8, 1.0, 1.2])
         with c_cb1:
             cb_src_label = st.selectbox(
                 "Origem do tabuleiro:",
-                options=["Calibração (data/calibration/pairs)", "Capturas (data/captures)"],
+                options=[
+                    "Capturas (data/captures)",
+                    "Calibração (data/calibration/pairs) — apenas diagnóstico",
+                ],
                 index=0,
                 key="rec_cb_source",
             )
-        cb_dir = CALIB_PAIRS_DIR if cb_src_label.startswith("Calibração") else CAPTURES_DIR
+        cb_is_calib_dataset = cb_src_label.startswith("Calibração")
+        cb_dir = CALIB_PAIRS_DIR if cb_is_calib_dataset else CAPTURES_DIR
         cb_pairs = _list_offline_pairs(cb_dir)
         cb_ids = list(cb_pairs.keys())
         with c_cb2:
             chosen_cb_id = st.selectbox(
-                "Par do tabuleiro sobre a mesa:",
+                "Par do tabuleiro:",
                 options=cb_ids if cb_ids else ["(nenhum par encontrado)"],
                 index=0,
                 disabled=not cb_ids,
@@ -378,24 +485,43 @@ def _render_issue4_controls(
                 step=0.5,
                 key="rec_cb_thickness_mm",
             )
+        confirm_on_table = st.checkbox(
+            f"Confirmo que este par captura o tabuleiro apoiado horizontalmente sobre a mesa da montagem ativa (`{active_setup_id or '—'}`).",
+            value=False,
+            key="rec_cb_confirm_on_table",
+        )
         with c_cb4:
             st.markdown("<div style='height: 27px;'></div>", unsafe_allow_html=True)
             save_plane_clicked = st.button(
                 "Salvar referência local",
                 width="stretch",
-                disabled=not cb_ids,
+                disabled=(not cb_ids or not confirm_on_table or not active_setup_id),
                 key="rec_save_plane_btn",
+            )
+        if cb_is_calib_dataset:
+            st.warning(
+                "Pares do dataset de calibração (`data/calibration/pairs`) não representam "
+                "automaticamente a mesa da montagem; mantenha-os apenas para diagnóstico."
             )
         if cb_ids:
             chessboard_pair = _load_offline_stereo_pair(cb_dir, chosen_cb_id)
 
     elif plane_method == "saved_reference":
         if PLANE_REFERENCE_DEFAULT_PATH.exists():
-            st.caption(f"Referência local detectada: `{PLANE_REFERENCE_DEFAULT_PATH}`.")
+            try:
+                saved_ref = load_plane_reference(PLANE_REFERENCE_DEFAULT_PATH)
+                m = saved_ref.metadata
+                inv_txt = " | INVALIDADA" if m.invalidated else ""
+                st.caption(
+                    f"Referência local `{PLANE_REFERENCE_DEFAULT_PATH}`: sessão=`{m.setup_id}`, "
+                    f"par=`{m.source_pair_id}`, uso=`{m.reference_usage}`, espessura={m.board_thickness_m * 1000:.1f} mm{inv_txt}."
+                )
+            except Exception as exc:
+                st.warning(f"Falha ao ler metadados de `{PLANE_REFERENCE_DEFAULT_PATH}`: {exc}")
         else:
             st.warning(
                 f"Nenhuma referência salva encontrada em `{PLANE_REFERENCE_DEFAULT_PATH}`. "
-                "Estime via 'Tabuleiro de referência' e clique em 'Salvar referência local'."
+                "Estime via 'Tabuleiro de referência' com confirmação explícita e clique em 'Salvar referência local'."
             )
 
     with st.expander("Configurações avançadas (Segmentação, Plano e Filtragem 3D)", expanded=False):
@@ -468,6 +594,7 @@ def _render_issue4_controls(
     )
     cb_cfg = ChessboardPlaneConfig(
         board_thickness_m=float(board_thickness_mm) / 1000.0,
+        confirmed_resting_on_table=bool(confirm_on_table),
     )
     ransac_cfg = RansacPlaneConfig(
         distance_threshold_m=float(ransac_thr_mm) / 1000.0,
@@ -496,7 +623,16 @@ def _render_issue4_controls(
         ransac_plane=ransac_cfg,
         filtering=filter_cfg,
     )
-    return recon_cfg, bg_pair, chessboard_pair, save_plane_clicked, int(max_disp_pts)
+    return (
+        recon_cfg,
+        bg_pair,
+        bg_setup_id,
+        bg_calib_fp,
+        chessboard_pair,
+        save_plane_clicked,
+        active_setup_id,
+        int(max_disp_pts),
+    )
 
 
 def _render_issue4_tabs(
@@ -519,8 +655,14 @@ def _render_issue4_tabs(
     seg = recon_res.segmentation
     qual = recon_res.quality
     plane_res = recon_res.plane_result
+    elig = recon_res.eligibility
 
     with sub_seg:
+        if not elig.eligible:
+            st.info(
+                f"Medição automática bloqueada ({len(elig.blocking_reasons)} motivo(s)); "
+                "visualizações diagnósticas permanecem disponíveis abaixo."
+            )
         c_s1, c_s2, c_s3 = st.columns(3)
         with c_s1:
             mask_vis = render_segmentation_mask_image(seg)
@@ -547,6 +689,11 @@ def _render_issue4_tabs(
             st.warning(warn)
 
     with sub_cloud:
+        if not elig.eligible:
+            st.info(
+                f"Medição automática bloqueada ({len(elig.blocking_reasons)} motivo(s)); "
+                "visualização 3D permanece disponível para diagnóstico."
+            )
         c_p1, c_p2, c_p3 = st.columns([1.5, 1.5, 1.2])
         with c_p1:
             view_mode = st.selectbox(
@@ -614,6 +761,39 @@ def _render_issue4_tabs(
                 )
 
     with sub_qual:
+        st.markdown("#### Elegibilidade para Medição Automática (Issue #5)")
+        elig_border = "#10B981" if elig.eligible else "#EF4444"
+        elig_title = (
+            "Elegível algoritmicamente (aguardando Issue #5 / validação física Issue #8)"
+            if elig.eligible
+            else "Medição automática bloqueada"
+        )
+        reasons_html = ""
+        if elig.blocking_reasons:
+            items = "".join(f"<li>{html.escape(r)}</li>" for r in elig.blocking_reasons)
+            reasons_html = f"<ul style='margin:0.4rem 0 0 1.2rem; color:#FCA5A5; font-size:0.82rem;'>{items}</ul>"
+        render_html(f"""
+        <div class="pm-card" style="border-left: 4px solid {elig_border}; margin-bottom: 1rem;">
+            <div style="font-weight: 700; color: #F1F5F9; font-size: 0.95rem;">
+                {html.escape(elig_title)}
+            </div>
+            <div style="font-size: 0.8rem; color: #94A3B8; margin-top: 0.25rem;">
+                Status: <code>{html.escape(elig.status)}</code> | Precisão dimensional validada fisicamente: <strong>Não (Issue #8)</strong>
+            </div>
+            {reasons_html}
+            <div style="font-size: 0.78rem; color: #CBD5E1; margin-top: 0.45rem;">
+                {html.escape(elig.disclaimer)}
+            </div>
+        </div>
+        """)
+
+        if recon_res.background_compatibility is not None:
+            bgc = recon_res.background_compatibility
+            st.caption(
+                f"Compatibilidade do fundo vazio: `{bgc.status}` | "
+                f"Imobilidade física comprovada por metadados: `Não`"
+            )
+
         st.markdown("#### Indicadores de Qualidade da Reconstrução")
         q1, q2, q3, q4 = st.columns(4)
         with q1:
@@ -815,9 +995,18 @@ def _render_cv_pipeline_expander(captured_pair: Optional[StereoPair], pair_label
             )
             return
 
-        # Controles da Issue #4 (Segmentação, Plano de Apoio e Filtragem 3D)
+        # Controles da Issue #4 (Sessão, Segmentação, Plano de Apoio e Filtragem 3D)
         img_h, img_w = captured_pair.left.shape[:2]
-        recon_cfg, bg_pair, chessboard_pair, save_plane_clicked, max_display_pts = _render_issue4_controls(
+        (
+            recon_cfg,
+            bg_pair,
+            bg_setup_id,
+            bg_calib_fp,
+            chessboard_pair,
+            save_plane_clicked,
+            active_setup_id,
+            max_display_pts,
+        ) = _render_issue4_controls(
             img_width=img_w,
             img_height=img_h,
         )
@@ -912,6 +1101,12 @@ def _render_cv_pipeline_expander(captured_pair: Optional[StereoPair], pair_label
                     )
                     bg_depth_res = estimate_depth(bg_disp_res, bg_rect_res.maps, config=depth_cfg)
 
+            known_incompat: List[str] = []
+            if board_align is not None and board_align.median_abs_dy_px > 3.0:
+                known_incompat.append(
+                    f"Desalinhamento epipolar elevado no par atual (mediana |yL-yR|={board_align.median_abs_dy_px:.2f} px > 3,0 px)."
+                )
+
             recon_res = run_reconstruction_pipeline(
                 rect_result=rect_res,
                 depth_result=depth_res,
@@ -921,18 +1116,32 @@ def _render_cv_pipeline_expander(captured_pair: Optional[StereoPair], pair_label
                 background_depth_result=bg_depth_res,
                 chessboard_pair=chessboard_pair,
                 saved_plane_path=PLANE_REFERENCE_DEFAULT_PATH,
+                expected_setup_id=active_setup_id or None,
+                current_setup_id=active_setup_id or None,
+                background_setup_id=bg_setup_id,
+                background_calibration_fingerprint=bg_calib_fp,
+                known_incompatibilities=known_incompat,
+                require_physical_table_reference=True,
             )
 
             if save_plane_clicked:
                 if recon_res.plane_result.success and recon_res.plane_result.method == "chessboard":
-                    ref = create_plane_reference(
-                        recon_res.plane_result,
-                        calibration=calib,
-                        maps=maps,
-                        source_pair_id=str(st.session_state.get("rec_cb_pair_id", "chessboard")),
-                    )
-                    saved_path = save_plane_reference(ref, PLANE_REFERENCE_DEFAULT_PATH)
-                    st.success(f"Referência do plano salva em `{saved_path}`.")
+                    if not recon_cfg.chessboard_plane.confirmed_resting_on_table:
+                        st.error("Confirme explicitamente que o tabuleiro estava apoiado sobre a mesa antes de salvar.")
+                    elif not active_setup_id:
+                        st.error("Informe o identificador de sessão (setup_id) antes de salvar a referência.")
+                    else:
+                        ref = create_plane_reference(
+                            recon_res.plane_result,
+                            calibration=calib,
+                            maps=maps,
+                            setup_id=active_setup_id,
+                            source_pair_id=str(st.session_state.get("rec_cb_pair_id", "chessboard")),
+                            confirmed_resting_on_table=True,
+                            reference_usage=PLANE_REFERENCE_USAGE_PHYSICAL,
+                        )
+                        saved_path = save_plane_reference(ref, PLANE_REFERENCE_DEFAULT_PATH)
+                        st.success(f"Referência física do plano salva em `{saved_path}` (sessão `{active_setup_id}`).")
                 else:
                     st.error(
                         recon_res.plane_result.failure_reason

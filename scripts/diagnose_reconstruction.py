@@ -35,15 +35,19 @@ from src.calibration import StereoCalibrationResult, detect_stereo_corners
 from src.depth import DepthConfig, DepthFormulaMetadata, DepthResult, compute_depth_stats, estimate_depth
 from src.disparity import SGBMConfig, compute_disparity, estimate_disparity_range
 from src.plane import (
+    PLANE_REFERENCE_USAGE_DIAGNOSTIC,
+    PLANE_REFERENCE_USAGE_PHYSICAL,
     ChessboardPlaneConfig,
     IncompatiblePlaneReferenceError,
     PlaneEstimationResult,
+    PlanePersistenceError,
     RansacPlaneConfig,
     SupportPlane,
     compare_planes,
     create_plane_reference,
     estimate_plane_from_chessboard,
     estimate_plane_ransac,
+    invalidate_plane_reference,
     load_and_validate_plane_reference,
     save_plane_reference,
 )
@@ -66,6 +70,9 @@ from src.rectification import (
     StereoRectifier,
 )
 from src.segmentation import (
+    BG_COMPAT_CONFIRMED_METADATA,
+    BG_COMPAT_KNOWN_INCOMPATIBLE,
+    BG_COMPAT_UNKNOWN_PHYSICAL,
     SegmentationConfig,
     render_segmentation_mask_image,
     render_segmentation_overlay,
@@ -346,15 +353,59 @@ def diagnose_real_chessboard_pair(
 
     thickness_shift_mm = float(abs(cb_plane_5mm.plane.d - cb_plane_0.plane.d) * 1000.0)
 
-    # 2. Persistência e teste de invalidação com calibração D / setup_id distinto
+    # 2. Persistência e teste de guarda diagnóstico vs. físico / sessão / calibração D / invalidação
+    diag_ref_path = output_dir / f"{pair_id}_diag_plane_ref.json"
+    diag_ref_obj = create_plane_reference(
+        cb_plane_5mm,
+        calib_b,
+        maps,
+        setup_id="expB_rig",
+        source_pair_id=pair_id,
+        confirmed_resting_on_table=False,
+        reference_usage=PLANE_REFERENCE_USAGE_DIAGNOSTIC,
+    )
+    save_plane_reference(diag_ref_obj, diag_ref_path)
+
+    rejected_diagnostic_as_physical = False
+    try:
+        load_and_validate_plane_reference(
+            calib_b,
+            maps,
+            filepath=diag_ref_path,
+            expected_setup_id="expB_rig",
+            require_physical_table_reference=True,
+        )
+    except IncompatiblePlaneReferenceError:
+        rejected_diagnostic_as_physical = True
+
     ref_path = output_dir / f"{pair_id}_plane_ref.json"
-    ref_obj = create_plane_reference(cb_plane_5mm, calib_b, maps, setup_id="expB_rig", source_pair_id=pair_id)
+    ref_obj = create_plane_reference(
+        cb_plane_5mm,
+        calib_b,
+        maps,
+        setup_id="expB_rig",
+        source_pair_id=pair_id,
+        confirmed_resting_on_table=True,
+        reference_usage=PLANE_REFERENCE_USAGE_PHYSICAL,
+    )
     save_plane_reference(ref_obj, ref_path)
 
-    _, compat_b = load_and_validate_plane_reference(calib_b, maps, filepath=ref_path, expected_setup_id="expB_rig")
+    _, compat_b = load_and_validate_plane_reference(
+        calib_b,
+        maps,
+        filepath=ref_path,
+        expected_setup_id="expB_rig",
+        require_physical_table_reference=True,
+    )
     rejected_wrong_setup = False
     try:
-        load_and_validate_plane_reference(calib_b, maps, filepath=ref_path, expected_setup_id="other_rig")
+        load_and_validate_plane_reference(
+            calib_b,
+            maps,
+            filepath=ref_path,
+            expected_setup_id="other_rig",
+            require_physical_table_reference=True,
+        )
     except IncompatiblePlaneReferenceError:
         rejected_wrong_setup = True
 
@@ -362,10 +413,28 @@ def diagnose_real_chessboard_pair(
     if calib_d is not None:
         maps_d, _ = StereoRectifier().get_maps(calib_d, config=rect_cfg)
         try:
-            load_and_validate_plane_reference(calib_d, maps_d, filepath=ref_path)
+            load_and_validate_plane_reference(
+                calib_d,
+                maps_d,
+                filepath=ref_path,
+                require_physical_table_reference=True,
+            )
             rejected_calib_d = False
         except IncompatiblePlaneReferenceError:
             rejected_calib_d = True
+
+    invalidate_plane_reference(ref_path, reason="Teste de invalidação em diagnóstico offline")
+    rejected_after_invalidation = False
+    try:
+        load_and_validate_plane_reference(
+            calib_b,
+            maps,
+            filepath=ref_path,
+            expected_setup_id="expB_rig",
+            require_physical_table_reference=True,
+        )
+    except IncompatiblePlaneReferenceError:
+        rejected_after_invalidation = True
 
     # 3. ROI retangular projetada dos cantos do tabuleiro para testar nuvem + RANSAC
     corner_res = detect_stereo_corners(img_l, img_r, config=calib_b.chessboard_config, pair_id=pair_id)
@@ -468,9 +537,13 @@ def diagnose_real_chessboard_pair(
             "thickness_5mm_shift_measured_mm": round(thickness_shift_mm, 3),
         },
         "persistence_checks": {
+            "diagnostic_ref_rejected_as_physical": bool(rejected_diagnostic_as_physical),
             "compatible_with_exp_B": bool(compat_b.compatible),
+            "compatibility_status": compat_b.status,
+            "physical_immobility_verified": bool(compat_b.physical_immobility_verified),
             "rejected_wrong_setup_id": bool(rejected_wrong_setup),
             "rejected_with_exp_D": rejected_calib_d,
+            "rejected_after_invalidation": bool(rejected_after_invalidation),
         },
         "roi_cloud_metrics": {
             "scene_points": scene_cloud.size,
@@ -715,6 +788,8 @@ def run_synthetic_suite(output_dir: Path) -> Dict[str, Any]:
         depth_result=depth_s1,
         config=cfg_s1,
         background_rect_result=bg_rect_s1,
+        current_setup_id="synth_session_1",
+        background_setup_id="synth_session_1",
     )
 
     # Também valida segmentação alternativa color_intensity na mesma cena S1
@@ -781,6 +856,13 @@ def run_synthetic_suite(output_dir: Path) -> Dict[str, Any]:
         "filtered_max_height_mm": round(float(np.max(filt_heights_mm)) if len(filt_heights_mm) else 0.0, 2),
         "gt_xyz_span_mm": [round(float(v), 2) for v in gt_span_mm],
         "filtered_xyz_span_mm": [round(float(v), 2) for v in filt_span_mm],
+        "eligibility_status": res_s1.eligibility.status,
+        "eligible_for_measurement": res_s1.eligibility.eligible,
+        "background_compatibility_status": (
+            res_s1.background_compatibility.status
+            if res_s1.background_compatibility is not None
+            else None
+        ),
     }
 
     # ------------------------------------------------------------------------
@@ -987,6 +1069,264 @@ def run_synthetic_suite(output_dir: Path) -> Dict[str, Any]:
 
 
 # ============================================================================
+# Bloco C: Verificações Pontuais da Revisão Externa
+# ============================================================================
+
+
+def run_review_security_checks(
+    calib_b: StereoCalibrationResult,
+    output_dir: Path,
+) -> Dict[str, Any]:
+    """Executa verificações pontuais para os 7 itens de segurança e integração."""
+    checks: Dict[str, Any] = {}
+    rng = np.random.default_rng(777)
+
+    # 1. Compensação da espessura do tabuleiro (n·X + d = 0, d > 0 => d_table = d_board + t)
+    n_test = np.array([0.0, -np.cos(np.radians(28.0)), -np.sin(np.radians(28.0))], dtype=np.float64)
+    c_board = np.array([0.0, 0.05, 0.55], dtype=np.float64)
+    d_board = -float(np.dot(n_test, c_board))
+    plane_board = SupportPlane(normal=n_test, d=d_board, centroid=c_board)
+    thickness_m = 0.006
+    plane_table = plane_board.shift_along_normal(-thickness_m)
+
+    board_pts = np.array([c_board, c_board + np.array([0.05, 0.0, 0.0])])
+    table_pts = board_pts - thickness_m * plane_board.normal[None, :]
+    checks["1_board_thickness_compensation"] = {
+        "synthetic": True,
+        "thickness_mm": 6.0,
+        "d_board_m": round(float(plane_board.d), 6),
+        "d_table_m": round(float(plane_table.d), 6),
+        "d_table_minus_d_board_mm": round(float((plane_table.d - plane_board.d) * 1000.0), 4),
+        "board_signed_height_above_table_mm": round(float(np.mean(plane_table.signed_distances(board_pts)) * 1000.0), 4),
+        "table_signed_height_above_table_mm": round(float(np.mean(plane_table.signed_distances(table_pts)) * 1000.0), 4),
+        "origin_positive_side_d_table_gt_d_board": bool(plane_table.d > plane_board.d > 0.0),
+    }
+
+    # 2. Referência de plano de outra sessão + guarda diagnóstico vs físico
+    rectifier = StereoRectifier()
+    maps_b, _ = rectifier.get_maps(calib_b, config=RectificationConfig(alpha=1.0, zero_disparity=True))
+    pid = REAL_CONSISTENT_PAIRS[0]
+    img_l = cv2.imread(str(DEFAULT_CALIB_PAIRS_DIR / f"{pid}_left.png"))
+    img_r = cv2.imread(str(DEFAULT_CALIB_PAIRS_DIR / f"{pid}_right.png"))
+    cb_est = estimate_plane_from_chessboard(
+        img_l,
+        img_r,
+        calib_b,
+        maps_b,
+        config=ChessboardPlaneConfig(board_thickness_m=0.004, confirmed_resting_on_table=True),
+        source_pair_id=pid,
+    )
+
+    unconfirmed_creation_blocked = False
+    try:
+        create_plane_reference(
+            cb_est,
+            calib_b,
+            maps_b,
+            setup_id="sessao_A",
+            confirmed_resting_on_table=False,
+            reference_usage=PLANE_REFERENCE_USAGE_PHYSICAL,
+        )
+    except PlanePersistenceError:
+        unconfirmed_creation_blocked = True
+
+    sess_ref_path = output_dir / "review_session_plane_ref.json"
+    save_plane_reference(
+        create_plane_reference(
+            cb_est,
+            calib_b,
+            maps_b,
+            setup_id="sessao_A",
+            source_pair_id=pid,
+            confirmed_resting_on_table=True,
+            reference_usage=PLANE_REFERENCE_USAGE_PHYSICAL,
+        ),
+        sess_ref_path,
+    )
+    _, compat_same = load_and_validate_plane_reference(
+        calib_b, maps_b, filepath=sess_ref_path, expected_setup_id="sessao_A"
+    )
+    rejected_other_session = False
+    other_session_reason = ""
+    try:
+        load_and_validate_plane_reference(
+            calib_b, maps_b, filepath=sess_ref_path, expected_setup_id="sessao_B"
+        )
+    except IncompatiblePlaneReferenceError as exc:
+        rejected_other_session = True
+        other_session_reason = str(exc)
+
+    checks["2_plane_reference_other_session"] = {
+        "unconfirmed_physical_creation_blocked": unconfirmed_creation_blocked,
+        "accepted_same_session_status": compat_same.status,
+        "physical_immobility_verified": compat_same.physical_immobility_verified,
+        "rejected_other_session": rejected_other_session,
+        "other_session_reason": other_session_reason,
+    }
+
+    # Cena sintética base reutilizada nos checks 3..7
+    theta1 = np.radians(28.0)
+    n_s1 = np.array([0.0, -np.cos(theta1), -np.sin(theta1)], dtype=np.float64)
+    c_s1 = np.array([0.0, 0.08, 0.58], dtype=np.float64)
+    gt_plane_s1 = SupportPlane(normal=n_s1, d=-float(np.dot(n_s1, c_s1)), centroid=c_s1)
+    s1_data = _project_box_and_plane_scene(
+        gt_plane=gt_plane_s1,
+        box_dims_m=(0.16, 0.12, 0.08),
+        rng=rng,
+        noise_std_m=0.0015,
+        missing_hole=True,
+    )
+    rect_s1 = _build_synthetic_maps_and_rect(scene_bgr=s1_data["scene_img"])
+    bg_rect_s1 = _build_synthetic_maps_and_rect(scene_bgr=s1_data["bg_img"])
+    depth_s1 = _build_synthetic_depth_result(s1_data["points_3d_grid"], s1_data["valid_depth"], rect_s1.maps)
+    bg_depth_s1 = _build_synthetic_depth_result(s1_data["clean_points_3d_grid"], s1_data["valid_depth"], bg_rect_s1.maps)
+
+    # 3. Fundo incompatível utilizado exclusivamente pelo RANSAC (segmentação por cor)
+    bg_rect_diff_key = _build_synthetic_maps_and_rect(scene_bgr=s1_data["bg_img"])
+    bg_rect_diff_key.maps.cache_key = "different_rectification_key"
+    cfg_ransac_color = ReconstructionConfig(
+        bounds=PointCloudBounds(z_min_m=0.15, z_max_m=1.50),
+        segmentation=SegmentationConfig(strategy="color_intensity", min_hsv_value=50, min_area_px=300),
+        plane_method="ransac",
+        ransac_plane=RansacPlaneConfig(distance_threshold_m=0.006, min_inliers=400, random_seed=42),
+    )
+    res_bg_diff_key = run_reconstruction_pipeline(
+        rect_result=rect_s1,
+        depth_result=depth_s1,
+        config=cfg_ransac_color,
+        background_rect_result=bg_rect_diff_key,
+        background_depth_result=bg_depth_s1,
+        current_setup_id="sessao_A",
+        background_setup_id="sessao_A",
+    )
+    res_bg_diff_sess = run_reconstruction_pipeline(
+        rect_result=rect_s1,
+        depth_result=depth_s1,
+        config=cfg_ransac_color,
+        background_rect_result=bg_rect_s1,
+        background_depth_result=bg_depth_s1,
+        current_setup_id="sessao_B",
+        background_setup_id="sessao_A",
+    )
+    res_bg_legacy = run_reconstruction_pipeline(
+        rect_result=rect_s1,
+        depth_result=depth_s1,
+        config=cfg_ransac_color,
+        background_rect_result=bg_rect_s1,
+        background_depth_result=bg_depth_s1,
+        current_setup_id="sessao_B",
+        background_setup_id=None,
+    )
+    checks["3_incompatible_background_for_ransac"] = {
+        "synthetic": True,
+        "divergent_cache_key": {
+            "bg_compat_status": res_bg_diff_key.background_compatibility.status if res_bg_diff_key.background_compatibility else None,
+            "plane_success": res_bg_diff_key.plane_result.success,
+            "eligible": res_bg_diff_key.eligibility.eligible,
+            "blocking_codes": res_bg_diff_key.eligibility.blocking_codes,
+        },
+        "divergent_setup_id": {
+            "bg_compat_status": res_bg_diff_sess.background_compatibility.status if res_bg_diff_sess.background_compatibility else None,
+            "plane_success": res_bg_diff_sess.plane_result.success,
+            "eligible": res_bg_diff_sess.eligibility.eligible,
+            "blocking_codes": res_bg_diff_sess.eligibility.blocking_codes,
+        },
+        "legacy_without_setup_id": {
+            "bg_compat_status": res_bg_legacy.background_compatibility.status if res_bg_legacy.background_compatibility else None,
+            "plane_success": res_bg_legacy.plane_result.success,
+            "eligible": res_bg_legacy.eligibility.eligible,
+            "advisory_warnings_count": len(res_bg_legacy.eligibility.advisory_warnings),
+        },
+    }
+
+    # 4. Segmentação ambígua -> bloqueada na elegibilidade, diagnóstico mantido
+    amb_img = np.full((480, 640, 3), (16, 16, 18), dtype=np.uint8)
+    cv2.rectangle(amb_img, (0, 20), (95, 170), (200, 200, 200), -1)
+    cv2.rectangle(amb_img, (260, 180), (380, 260), (60, 175, 220), -1)
+    cv2.rectangle(amb_img, (440, 200), (520, 280), (210, 150, 50), -1)
+    rect_amb = _build_synthetic_maps_and_rect(scene_bgr=amb_img)
+    res_amb = run_reconstruction_pipeline(
+        rect_result=rect_amb,
+        depth_result=depth_s1,
+        config=cfg_ransac_color,
+    )
+    checks["4_ambiguous_segmentation_eligibility"] = {
+        "synthetic": True,
+        "is_ambiguous": res_amb.segmentation.is_ambiguous,
+        "visual_mask_generated": res_amb.segmentation.visual_area_px > 0,
+        "eligible": res_amb.eligibility.eligible,
+        "blocking_codes": res_amb.eligibility.blocking_codes,
+    }
+
+    # 5. Ausência de plano -> bloqueada, nuvem e máscara disponíveis
+    cfg_no_plane = ReconstructionConfig(
+        bounds=PointCloudBounds(z_min_m=0.15, z_max_m=1.50),
+        segmentation=SegmentationConfig(strategy="color_intensity", min_hsv_value=50, min_area_px=300),
+        plane_method="none",
+    )
+    res_no_plane = run_reconstruction_pipeline(
+        rect_result=rect_s1,
+        depth_result=depth_s1,
+        config=cfg_no_plane,
+    )
+    checks["5_missing_plane_eligibility"] = {
+        "synthetic": True,
+        "plane_available": res_no_plane.quality.plane_available,
+        "filtered_points_available": res_no_plane.object_cloud_filtered.size,
+        "eligible": res_no_plane.eligibility.eligible,
+        "blocking_codes": res_no_plane.eligibility.blocking_codes,
+    }
+
+    # 6. Nuvem insuficiente e cobertura crítica -> bloqueada
+    sparse_valid_mask = s1_data["valid_depth"].copy()
+    # Remove profundidade da maior parte do objeto deixando apenas ~40 pixels esparsos
+    ys_obj, xs_obj = np.nonzero(s1_data["gt_box_mask"])
+    sparse_valid_mask[ys_obj, xs_obj] = False
+    sparse_valid_mask[ys_obj[:40], xs_obj[:40]] = True
+    depth_sparse = _build_synthetic_depth_result(s1_data["clean_points_3d_grid"], sparse_valid_mask, rect_s1.maps)
+    res_sparse = run_reconstruction_pipeline(
+        rect_result=rect_s1,
+        depth_result=depth_sparse,
+        config=cfg_ransac_color,
+    )
+    checks["6_insufficient_cloud_eligibility"] = {
+        "synthetic": True,
+        "final_points": res_sparse.object_cloud_filtered.size,
+        "coverage_pct": round(float(res_sparse.quality.object_depth_coverage_pct), 2),
+        "eligible": res_sparse.eligibility.eligible,
+        "blocking_codes": res_sparse.eligibility.blocking_codes,
+    }
+
+    # 7. Cenário sintético válido -> elegível algoritmicamente (não validado fisicamente)
+    cfg_valid = ReconstructionConfig(
+        bounds=PointCloudBounds(z_min_m=0.15, z_max_m=1.50),
+        segmentation=SegmentationConfig(strategy="background_subtraction", diff_threshold=20.0, min_area_px=300),
+        plane_method="ransac",
+        ransac_plane=RansacPlaneConfig(distance_threshold_m=0.006, min_inliers=500, random_seed=42),
+    )
+    res_valid = run_reconstruction_pipeline(
+        rect_result=rect_s1,
+        depth_result=depth_s1,
+        config=cfg_valid,
+        background_rect_result=bg_rect_s1,
+        background_depth_result=bg_depth_s1,
+        current_setup_id="sessao_A",
+        background_setup_id="sessao_A",
+    )
+    checks["7_valid_synthetic_eligibility"] = {
+        "synthetic": True,
+        "eligible": res_valid.eligibility.eligible,
+        "status": res_valid.eligibility.status,
+        "blocking_codes": res_valid.eligibility.blocking_codes,
+        "dimensional_accuracy_validated": res_valid.eligibility.dimensional_accuracy_validated,
+        "background_compat_status": res_valid.background_compatibility.status if res_valid.background_compatibility else None,
+        "final_points": res_valid.object_cloud_filtered.size,
+    }
+
+    return checks
+
+
+# ============================================================================
 # CLI Principal
 # ============================================================================
 
@@ -1023,6 +1363,9 @@ def main() -> int:
         logger.info("Executando bateria de cenários geométricos sintéticos [SINTETICO]...")
         synth_results = run_synthetic_suite(out_dir)
 
+        logger.info("Executando verificações pontuais da revisão externa...")
+        review_checks = run_review_security_checks(calib_b, out_dir)
+
         summary = {
             "experimental_context": {
                 "active_calibration": str(args.calibration),
@@ -1033,6 +1376,7 @@ def main() -> int:
             },
             "real_pairs_experiment_B": real_results,
             "synthetic_scenarios": synth_results,
+            "review_security_checks": review_checks,
         }
 
     summary_path = out_dir / "summary.json"

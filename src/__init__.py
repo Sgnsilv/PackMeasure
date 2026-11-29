@@ -83,7 +83,12 @@ from src.packaging import (
     RecommendationResult,
 )
 from src.plane import (
+    COMPATIBILITY_CONFIRMED_METADATA,
+    COMPATIBILITY_KNOWN_INCOMPATIBLE,
+    COMPATIBILITY_UNKNOWN_PHYSICAL,
     PLANE_REFERENCE_DEFAULT_PATH,
+    PLANE_REFERENCE_USAGE_DIAGNOSTIC,
+    PLANE_REFERENCE_USAGE_PHYSICAL,
     PLANE_STORAGE_VERSION,
     ChessboardPlaneConfig,
     IncompatiblePlaneReferenceError,
@@ -106,6 +111,7 @@ from src.plane import (
     estimate_plane_from_chessboard_pair,
     estimate_plane_ransac,
     fit_plane_svd,
+    invalidate_plane_reference,
     load_and_validate_plane_reference,
     load_plane_reference,
     orient_plane_normal,
@@ -128,13 +134,16 @@ from src.pointcloud import (
     subsample_point_cloud_for_display,
 )
 from src.reconstruction import (
+    DEFAULT_ELIGIBILITY_DISCLAIMER,
     DEFAULT_VALIDATION_DISCLAIMER,
     PLANE_METHODS,
+    MeasurementEligibility,
     ReconstructionConfig,
     ReconstructionConfigError,
     ReconstructionError,
     ReconstructionQuality,
     ReconstructionResult,
+    evaluate_measurement_eligibility,
     run_reconstruction_pipeline,
 )
 from src.rectification import (
@@ -151,6 +160,9 @@ from src.rectification import (
     evaluate_pair_chessboard_alignment,
 )
 from src.segmentation import (
+    BG_COMPAT_CONFIRMED_METADATA,
+    BG_COMPAT_KNOWN_INCOMPATIBLE,
+    BG_COMPAT_UNKNOWN_PHYSICAL,
     COMPONENT_SELECTION_MODES,
     SEGMENTATION_STRATEGIES,
     BackgroundCompatibilityError,
@@ -258,6 +270,9 @@ __all__ = [
     "estimate_depth",
     "render_depth_visualization",
     # Módulo de segmentação 2D (Issue #4)
+    "BG_COMPAT_CONFIRMED_METADATA",
+    "BG_COMPAT_KNOWN_INCOMPATIBLE",
+    "BG_COMPAT_UNKNOWN_PHYSICAL",
     "COMPONENT_SELECTION_MODES",
     "SEGMENTATION_STRATEGIES",
     "BackgroundCompatibilityError",
@@ -287,7 +302,12 @@ __all__ = [
     "filter_object_point_cloud",
     "subsample_point_cloud_for_display",
     # Módulo de estimação do plano de apoio (Issue #4)
+    "COMPATIBILITY_CONFIRMED_METADATA",
+    "COMPATIBILITY_KNOWN_INCOMPATIBLE",
+    "COMPATIBILITY_UNKNOWN_PHYSICAL",
     "PLANE_REFERENCE_DEFAULT_PATH",
+    "PLANE_REFERENCE_USAGE_DIAGNOSTIC",
+    "PLANE_REFERENCE_USAGE_PHYSICAL",
     "PLANE_STORAGE_VERSION",
     "ChessboardPlaneConfig",
     "IncompatiblePlaneReferenceError",
@@ -310,18 +330,22 @@ __all__ = [
     "estimate_plane_from_chessboard_pair",
     "estimate_plane_ransac",
     "fit_plane_svd",
+    "invalidate_plane_reference",
     "load_and_validate_plane_reference",
     "load_plane_reference",
     "orient_plane_normal",
     "save_plane_reference",
     "validate_plane_reference_compatibility",
     # Módulo orquestrador da reconstrução 3D (Issue #4)
+    "DEFAULT_ELIGIBILITY_DISCLAIMER",
     "DEFAULT_VALIDATION_DISCLAIMER",
     "PLANE_METHODS",
+    "MeasurementEligibility",
     "ReconstructionConfig",
     "ReconstructionConfigError",
     "ReconstructionError",
     "ReconstructionQuality",
     "ReconstructionResult",
+    "evaluate_measurement_eligibility",
     "run_reconstruction_pipeline",
 ]

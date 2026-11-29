@@ -16,11 +16,24 @@ retificada (``rectified_left_camera_m``, unidades em metros):
        a normal consistentemente para o lado onde o objeto está apoiado e evita aceitar
        uma face do próprio objeto como plano da mesa.
 
-Convenção Matemática do Plano:
-    ``n · P + d = 0``, com ``||n|| = 1`` e ``P = (X, Y, Z)`` em metros.
-    Altura assinada acima do plano: ``h(P) = n · P + d``.
+Convenção Matemática do Plano e Compensação da Espessura:
+    ``n · X + d = 0``, com ``||n|| = 1`` e ``X = (X, Y, Z)`` em metros.
+    Altura assinada acima do plano: ``h(X) = n · X + d``.
     A normal ``n`` é orientada para o semiespaço da origem da câmera esquerda retificada
     (lado onde o objeto está apoiado), garantindo ``h(0, 0, 0) = d > 0``.
+
+    Quando um tabuleiro rígido de espessura ``t = board_thickness_m >= 0`` repousa
+    horizontalmente sobre a mesa, os cantos detectados pertencem à face superior
+    do tabuleiro (``n · X_board + d_board = 0``), enquanto a superfície real da
+    mesa está deslocada de ``-t · n`` (abaixo do tabuleiro):
+        ``X_table = X_board - t · n``
+    Substituindo na equação do plano da mesa ``n · X_table + d_table = 0``:
+        ``n · (X_board - t · n) + d_table = 0``
+        ``(n · X_board) - t · ||n||^2 + d_table = 0``
+        ``(-d_board) - t + d_table = 0  ==>  d_table = d_board + t``.
+    Logo, ``h_table(X_board) = n · X_board + d_board + t = +t > 0`` (a face superior
+    do tabuleiro fica exatamente ``+t`` metros acima da mesa real) e a distância da
+    câmera à mesa aumenta para ``d_table = d_board + t > d_board``.
 """
 
 from __future__ import annotations
@@ -50,6 +63,13 @@ logger = logging.getLogger(__name__)
 
 PLANE_STORAGE_VERSION = "1.0"
 PLANE_REFERENCE_DEFAULT_PATH = Path("data/calibration/support_plane.json")
+
+PLANE_REFERENCE_USAGE_PHYSICAL = "physical_table_reference"
+PLANE_REFERENCE_USAGE_DIAGNOSTIC = "diagnostic_only"
+
+COMPATIBILITY_CONFIRMED_METADATA = "confirmed_by_metadata"
+COMPATIBILITY_UNKNOWN_PHYSICAL = "unknown_physical_compatibility"
+COMPATIBILITY_KNOWN_INCOMPATIBLE = "known_incompatible"
 
 
 # ============================================================================
@@ -139,14 +159,19 @@ class SupportPlane:
     def shift_along_normal(self, offset_m: float) -> "SupportPlane":
         """Desloca o plano ao longo de ``+n`` por ``offset_m`` metros.
 
-        Por exemplo, ao deslocar da face superior do tabuleiro para a mesa real
-        localizada ``t`` metros abaixo (``offset_m = -t``), o novo plano satisfaz
-        ``d_table = d_board + t``.
+        Demonstração para ``n · X + d = 0`` (``||n|| = 1``):
+            Para ``X' = X + offset_m * n``, tem-se:
+            ``n · X' + d' = (n · X) + offset_m + d' = -d + offset_m + d' = 0``
+            Logo ``d' = d - offset_m``.
+            Em particular, quando a mesa real está ``t = board_thickness_m >= 0`` abaixo
+            da face superior do tabuleiro (``offset_m = -t``), obtém-se exatamente
+            ``d_table = d_board + t``.
         """
         if not np.isfinite(offset_m):
             raise PlaneConfigError(f"offset_m inválido: {offset_m!r}.")
-        new_centroid = self.centroid + float(offset_m) * self.normal
-        new_d = -float(np.dot(self.normal, new_centroid))
+        proj_centroid = self.project_points(self.centroid.reshape(1, 3))[0]
+        new_centroid = proj_centroid + float(offset_m) * self.normal
+        new_d = float(self.d) - float(offset_m)
         return SupportPlane(
             normal=self.normal.copy(),
             d=new_d,
@@ -208,6 +233,7 @@ class ChessboardPlaneConfig:
     max_depth_m: float = 2.00
     max_rmse_m: float = 0.010
     chessboard_config: Optional[ChessboardConfig] = None
+    confirmed_resting_on_table: bool = False
 
     def validate(self) -> None:
         if not np.isfinite(self.board_thickness_m) or float(self.board_thickness_m) < 0.0:
@@ -279,6 +305,8 @@ class PlaneEstimationResult:
     inlier_ratio: Optional[float] = None
     source_description: str = ""
     quality_status: str = "unavailable"
+    is_physical_table_reference: bool = False
+    compatibility_status: Optional[str] = None
     extra_metrics: Dict[str, Any] = field(default_factory=dict)
     warnings: List[str] = field(default_factory=list)
     failure_reason: Optional[str] = None
@@ -302,6 +330,11 @@ class PlaneReferenceMetadata:
     setup_id: str
     source_pair_id: str
     board_thickness_m: float
+    confirmed_resting_on_table: bool = False
+    reference_usage: str = PLANE_REFERENCE_USAGE_DIAGNOSTIC
+    invalidated: bool = False
+    invalidated_at: Optional[str] = None
+    invalidated_reason: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         payload = asdict(self)
@@ -311,6 +344,10 @@ class PlaneReferenceMetadata:
     @classmethod
     def from_dict(cls, payload: Dict[str, Any]) -> "PlaneReferenceMetadata":
         img_sz = payload["image_size"]
+        confirmed = bool(payload.get("confirmed_resting_on_table", False))
+        default_usage = (
+            PLANE_REFERENCE_USAGE_PHYSICAL if confirmed else PLANE_REFERENCE_USAGE_DIAGNOSTIC
+        )
         return cls(
             storage_version=str(payload["storage_version"]),
             created_at=str(payload["created_at"]),
@@ -325,6 +362,11 @@ class PlaneReferenceMetadata:
             setup_id=str(payload.get("setup_id", "default")),
             source_pair_id=str(payload.get("source_pair_id", "")),
             board_thickness_m=float(payload.get("board_thickness_m", 0.0)),
+            confirmed_resting_on_table=confirmed,
+            reference_usage=str(payload.get("reference_usage", default_usage)),
+            invalidated=bool(payload.get("invalidated", False)),
+            invalidated_at=payload.get("invalidated_at"),
+            invalidated_reason=payload.get("invalidated_reason"),
         )
 
 
@@ -370,6 +412,8 @@ class PlaneCompatibilityResult:
     """Diagnóstico de compatibilidade entre referência salva e montagem atual."""
 
     compatible: bool
+    status: str = COMPATIBILITY_UNKNOWN_PHYSICAL
+    physical_immobility_verified: bool = False
     reasons: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
 
@@ -415,7 +459,12 @@ def orient_plane_normal(
         if reference_above_point is None
         else np.asarray(reference_above_point, dtype=np.float64).reshape(3)
     )
-    if float(np.dot(n, ref - c)) < 0.0:
+    signed_ref = float(np.dot(n, ref - c))
+    if abs(signed_ref) < 1e-9:
+        raise PlaneEstimationError(
+            "O plano estimado passa pelo ponto de referência (câmera); orientação da normal é ambígua."
+        )
+    if signed_ref < 0.0:
         n = -n
     d = -float(np.dot(n, c))
     return n, d
@@ -621,6 +670,11 @@ def estimate_plane_from_chessboard(
         warnings.append(
             f"Plano do tabuleiro ajustado com RMSE elevado ({residuals.rmse_m * 1000.0:.2f} mm)."
         )
+    if not cfg.confirmed_resting_on_table:
+        warnings.append(
+            "Plano do tabuleiro calculado apenas para diagnóstico; não confirmado como apoiado "
+            "horizontalmente sobre a mesa física da montagem."
+        )
 
     extra_metrics: Dict[str, Any] = {
         "epipolar_median_abs_dy_px": median_dy,
@@ -644,6 +698,7 @@ def estimate_plane_from_chessboard(
         inlier_ratio=float(len(pts3d_valid)) / float(len(pts3d)),
         source_description=source_pair_id,
         quality_status=quality_status,
+        is_physical_table_reference=bool(cfg.confirmed_resting_on_table),
         extra_metrics=extra_metrics,
         warnings=warnings,
         failure_reason=None,
@@ -699,11 +754,29 @@ def create_plane_reference(
     maps: RectificationMaps,
     setup_id: str = "default",
     source_pair_id: Optional[str] = None,
+    confirmed_resting_on_table: bool = False,
+    reference_usage: Optional[str] = None,
 ) -> PersistedPlaneReference:
     """Empacota um ``PlaneEstimationResult`` bem-sucedido com vínculo à calibração."""
     if not plane_result.success or plane_result.plane is None or plane_result.residuals is None:
         raise PlanePersistenceError(
             "Somente uma estimação de plano bem-sucedida pode ser persistida como referência."
+        )
+
+    resolved_usage = (
+        reference_usage
+        if reference_usage is not None
+        else (
+            PLANE_REFERENCE_USAGE_PHYSICAL
+            if confirmed_resting_on_table
+            else PLANE_REFERENCE_USAGE_DIAGNOSTIC
+        )
+    )
+    if resolved_usage not in (PLANE_REFERENCE_USAGE_PHYSICAL, PLANE_REFERENCE_USAGE_DIAGNOSTIC):
+        raise PlanePersistenceError(f"reference_usage inválido: {resolved_usage!r}.")
+    if resolved_usage == PLANE_REFERENCE_USAGE_PHYSICAL and not confirmed_resting_on_table:
+        raise PlanePersistenceError(
+            "Referência física da mesa exige confirmação explícita (confirmed_resting_on_table=True)."
         )
 
     meta = PlaneReferenceMetadata(
@@ -720,6 +793,9 @@ def create_plane_reference(
         setup_id=str(setup_id),
         source_pair_id=str(source_pair_id or plane_result.source_description),
         board_thickness_m=float(plane_result.board_thickness_m),
+        confirmed_resting_on_table=bool(confirmed_resting_on_table),
+        reference_usage=resolved_usage,
+        invalidated=False,
     )
     return PersistedPlaneReference(
         plane=plane_result.plane,
@@ -767,17 +843,50 @@ def load_plane_reference(
         ) from exc
 
 
+def invalidate_plane_reference(
+    filepath: Union[str, Path] = PLANE_REFERENCE_DEFAULT_PATH,
+    reason: str = "Invalidada manualmente (câmera movida ou bancada remontada).",
+) -> Path:
+    """Marca uma referência de plano salva como invalidada e grava em disco."""
+    ref = load_plane_reference(filepath)
+    ref.metadata.invalidated = True
+    ref.metadata.invalidated_at = datetime.now().astimezone().isoformat()
+    ref.metadata.invalidated_reason = str(reason)
+    return save_plane_reference(ref, filepath)
+
+
 def validate_plane_reference_compatibility(
     reference: PersistedPlaneReference,
     calibration: StereoCalibrationResult,
     maps: RectificationMaps,
     expected_setup_id: Optional[str] = None,
     strict_rectification: bool = False,
+    require_physical_table_reference: bool = True,
 ) -> PlaneCompatibilityResult:
-    """Valida vínculo entre a referência de plano salva e a calibração/montagem atual."""
+    """Valida vínculo entre a referência de plano salva e a calibração/montagem atual.
+
+    Nota importante:
+        Igualdade de ``setup_id``, ``calibration_fingerprint`` ou chaves de
+        retificação confirma apenas consistência de metadados declarados e nunca
+        comprova que as câmeras permaneceram fisicamente imóveis entre capturas.
+    """
     reasons: List[str] = []
     warnings: List[str] = []
     meta = reference.metadata
+
+    if meta.invalidated:
+        reasons.append(
+            f"Referência de plano foi invalidada explicitamente em {meta.invalidated_at or 'data desconhecida'}"
+            f" ({meta.invalidated_reason or 'sem motivo registrado'})."
+        )
+
+    if require_physical_table_reference and (
+        meta.reference_usage != PLANE_REFERENCE_USAGE_PHYSICAL or not meta.confirmed_resting_on_table
+    ):
+        reasons.append(
+            "Referência de plano é apenas diagnóstica ou não possui confirmação explícita de que o "
+            "tabuleiro estava apoiado horizontalmente sobre a mesa física."
+        )
 
     cur_fp = compute_calibration_fingerprint(calibration)
     if meta.calibration_fingerprint != cur_fp:
@@ -801,9 +910,10 @@ def validate_plane_reference_compatibility(
             "Matriz de rotação retificada R1 da referência é incompatível com o referencial esquerdo retificado atual."
         )
 
-    if expected_setup_id is not None and meta.setup_id != str(expected_setup_id):
+    exp_setup = expected_setup_id.strip() if isinstance(expected_setup_id, str) else expected_setup_id
+    if exp_setup is not None and exp_setup != "" and meta.setup_id != str(exp_setup):
         reasons.append(
-            f"Identificador de montagem '{meta.setup_id}' diverge do esperado '{expected_setup_id}'."
+            f"Identificador de montagem '{meta.setup_id}' diverge da sessão ativa '{exp_setup}'."
         )
 
     if meta.rectification_cache_key != maps.cache_key:
@@ -817,8 +927,25 @@ def validate_plane_reference_compatibility(
         else:
             warnings.append(msg)
 
+    if reasons:
+        status = COMPATIBILITY_KNOWN_INCOMPATIBLE
+    elif exp_setup is not None and exp_setup != "":
+        status = COMPATIBILITY_CONFIRMED_METADATA
+        warnings.append(
+            "Compatibilidade confirmada por metadados da sessão e calibração; isso não detecta "
+            "automaticamente movimentações físicas das câmeras."
+        )
+    else:
+        status = COMPATIBILITY_UNKNOWN_PHYSICAL
+        warnings.append(
+            "Referência carregada sem validação de sessão física (expected_setup_id ausente): "
+            "compatibilidade física desconhecida."
+        )
+
     return PlaneCompatibilityResult(
         compatible=(len(reasons) == 0),
+        status=status,
+        physical_immobility_verified=False,
         reasons=reasons,
         warnings=warnings,
     )
@@ -830,6 +957,7 @@ def load_and_validate_plane_reference(
     filepath: Union[str, Path] = PLANE_REFERENCE_DEFAULT_PATH,
     expected_setup_id: Optional[str] = None,
     strict_rectification: bool = False,
+    require_physical_table_reference: bool = True,
 ) -> Tuple[PlaneEstimationResult, PlaneCompatibilityResult]:
     """Carrega referência local e rejeita explicitamente caso seja incompatível."""
     ref = load_plane_reference(filepath)
@@ -839,10 +967,15 @@ def load_and_validate_plane_reference(
         maps=maps,
         expected_setup_id=expected_setup_id,
         strict_rectification=strict_rectification,
+        require_physical_table_reference=require_physical_table_reference,
     )
     if not compat.compatible:
         raise IncompatiblePlaneReferenceError(" ; ".join(compat.reasons))
 
+    is_phys = (
+        ref.metadata.reference_usage == PLANE_REFERENCE_USAGE_PHYSICAL
+        and ref.metadata.confirmed_resting_on_table
+    )
     est = PlaneEstimationResult(
         success=True,
         method="saved_reference",
@@ -855,6 +988,8 @@ def load_and_validate_plane_reference(
         inlier_ratio=1.0,
         source_description=f"{Path(filepath).name} ({ref.metadata.source_pair_id})",
         quality_status=ref.quality_status,
+        is_physical_table_reference=is_phys,
+        compatibility_status=compat.status,
         extra_metrics=dict(ref.extra_metrics),
         warnings=list(compat.warnings),
         failure_reason=None,
@@ -1117,6 +1252,7 @@ def estimate_plane_ransac(
             inlier_ratio=inlier_ratio,
             source_description=source_desc,
             quality_status=quality_status,
+            is_physical_table_reference=True,
             extra_metrics={
                 "peel_attempt": attempt,
                 "object_below_ratio": obj_below_ratio,
