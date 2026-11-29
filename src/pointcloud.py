@@ -888,6 +888,8 @@ def create_point_cloud_plotly_figure(
     secondary_fixed_color: Optional[str] = "rgba(148, 163, 184, 0.35)",
     max_display_points: int = 15000,
     title: str = "Nuvem de Pontos 3D (m)",
+    bounding_box: Optional[Any] = None,
+    show_bounding_box: bool = True,
 ) -> Tuple[go.Figure, bool]:
     """Cria figura interativa Plotly 3D com eixos em metros e tema PackMeasure.
 
@@ -931,10 +933,17 @@ def create_point_cloud_plotly_figure(
     ref_pts_list = [p_disp.points_xyz]
     if s_disp is not None and not s_disp.is_empty:
         ref_pts_list.append(s_disp.points_xyz)
+    if show_bounding_box and bounding_box is not None and hasattr(bounding_box, "vertices_3d_m"):
+        ref_pts_list.append(np.asarray(bounding_box.vertices_3d_m, dtype=np.float32))
     ref_pts = np.vstack(ref_pts_list) if any(len(a) > 0 for a in ref_pts_list) else np.zeros((0, 3))
 
     if show_plane and plane is not None:
         _add_plane_traces(fig, plane, ref_pts)
+
+    if show_bounding_box and bounding_box is not None:
+        from src.measurement import add_bounding_box_to_plotly_figure
+
+        add_bounding_box_to_plotly_figure(fig, bounding_box)
 
     fig.update_layout(
         title={"text": title, "font": {"color": "#F1F5F9", "size": 14}},

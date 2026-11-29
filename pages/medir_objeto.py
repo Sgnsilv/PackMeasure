@@ -29,6 +29,17 @@ from src.disparity import (
     estimate_disparity_range,
     render_disparity_visualization,
 )
+from src.measurement import (
+    BoundingBoxProjectionResult,
+    MeasurementConfig,
+    MeasurementResult,
+    PackagingParams,
+    create_plane_projection_plotly_figure,
+    measure_object_from_reconstruction,
+    project_bounding_box_to_original_left,
+    project_bounding_box_to_rectified_left,
+    render_bounding_box_projection,
+)
 from src.packaging import (
     DEFAULT_MARGIN_PER_FACE,
     DEFAULT_MIN_OCCUPANCY_THRESHOLD,
@@ -638,16 +649,19 @@ def _render_issue4_controls(
 def _render_issue4_tabs(
     sub_seg: Any,
     sub_cloud: Any,
+    sub_obb: Any,
     sub_qual: Any,
     rect_res: RectificationResult,
     recon_res: Optional[ReconstructionResult],
+    meas_res: Optional[MeasurementResult],
+    proj_res: Optional[BoundingBoxProjectionResult],
     recon_error_msg: Optional[str],
     max_display_points: int,
 ) -> None:
-    """Renderiza as abas de segmentação, nuvem 3D interativa e qualidade."""
+    """Renderiza as abas de segmentação, nuvem 3D interativa, OBB 3D e qualidade."""
     if recon_res is None:
         msg = recon_error_msg or "Reconstrução 3D indisponível para a configuração atual."
-        for tab in (sub_seg, sub_cloud, sub_qual):
+        for tab in (sub_seg, sub_cloud, sub_obb, sub_qual):
             with tab:
                 st.warning(msg)
         return
@@ -694,7 +708,7 @@ def _render_issue4_tabs(
                 f"Medição automática bloqueada ({len(elig.blocking_reasons)} motivo(s)); "
                 "visualização 3D permanece disponível para diagnóstico."
             )
-        c_p1, c_p2, c_p3 = st.columns([1.5, 1.5, 1.2])
+        c_p1, c_p2, c_p3, c_p4 = st.columns([1.4, 1.4, 1.0, 1.0])
         with c_p1:
             view_mode = st.selectbox(
                 "Exibição da nuvem:",
@@ -720,8 +734,18 @@ def _render_issue4_tabs(
                 disabled=not qual.plane_available,
                 key="rec_show_plane",
             )
+        with c_p4:
+            obb_available = bool(meas_res is not None and meas_res.success and meas_res.bounding_box is not None)
+            st.markdown("<div style='height: 27px;'></div>", unsafe_allow_html=True)
+            show_obb = st.checkbox(
+                "Exibir Bounding Box 3D",
+                value=obb_available,
+                disabled=not obb_available,
+                key="rec_show_obb",
+            )
 
         active_plane = plane_res.plane if (plane_res.success and show_plane) else None
+        active_obb = meas_res.bounding_box if (obb_available and show_obb and meas_res is not None) else None
         if view_mode == "Antes da filtragem":
             prim = recon_res.object_cloud_raw
             sec = None
@@ -752,19 +776,24 @@ def _render_issue4_tabs(
                 color_mode=color_mode,
                 max_display_points=max_display_points,
                 title=f"Reconstrução 3D — {view_mode} (referencial esquerdo retificado, m)",
+                bounding_box=active_obb,
+                show_bounding_box=bool(active_obb is not None),
             )
-            st.plotly_chart(fig, width="stretch")
+            st.plotly_chart(fig, width="stretch", key="exp_cloud_3d_chart")
             if was_subsampled:
                 st.caption(
                     f"Exibição subamostrada para até {max_display_points} pontos por traço por desempenho visual; "
                     "todo o processamento utilizou a nuvem completa."
                 )
 
+    with sub_obb:
+        _render_issue5_obb_tab(recon_res=recon_res, meas_res=meas_res, proj_res=proj_res)
+
     with sub_qual:
         st.markdown("#### Elegibilidade para Medição Automática (Issue #5)")
         elig_border = "#10B981" if elig.eligible else "#EF4444"
         elig_title = (
-            "Elegível algoritmicamente (aguardando Issue #5 / validação física Issue #8)"
+            "Elegível algoritmicamente para Issue #5 (aguardando validação física na Issue #8)"
             if elig.eligible
             else "Medição automática bloqueada"
         )
@@ -858,18 +887,199 @@ def _render_issue4_tabs(
         """)
 
 
+def _render_issue5_obb_tab(
+    recon_res: ReconstructionResult,
+    meas_res: Optional[MeasurementResult],
+    proj_res: Optional[BoundingBoxProjectionResult],
+) -> None:
+    """Renderiza a aba técnica da Bounding Box 3D e dimensões (Issue #5)."""
+    st.markdown("#### Bounding Box 3D e Referencial do Plano (Issue #5)")
+
+    if meas_res is None or not meas_res.success or meas_res.bounding_box is None:
+        st.info(
+            "Bounding Box 3D não calculada para esta captura "
+            "(medição bloqueada pela elegibilidade ou geometria degenerada)."
+        )
+        if meas_res is not None and meas_res.blocking_reasons:
+            for r in meas_res.blocking_reasons:
+                st.warning(r)
+        return
+
+    obb = meas_res.bounding_box
+    qual = meas_res.quality
+    frame = obb.plane_frame
+    ortho = frame.verify_orthonormality()
+
+    c_m1, c_m2, c_m3, c_m4 = st.columns(4)
+    with c_m1:
+        render_html(
+            render_metric_card(
+                "Orientação na mesa",
+                f"{format_ptbr_num(obb.orientation_deg, 1)}°",
+                f"mod 90°: {format_ptbr_num(obb.orientation_deg_mod90, 1)}°"
+                + (" | base ~quadrada" if obb.is_nearly_square else ""),
+            )
+        )
+    with c_m2:
+        dens_str = (
+            f"{format_ptbr_num(qual.point_density_per_cm2, 1)} pts/cm²"
+            if qual.point_density_per_cm2 is not None
+            else "—"
+        )
+        render_html(
+            render_metric_card(
+                "Pontos na OBB",
+                str(qual.points_used),
+                f"densidade base: {dens_str}",
+            )
+        )
+    with c_m3:
+        render_html(
+            render_metric_card(
+                "Ocupação espacial",
+                f"{qual.occupied_octants_count}/8 octantes",
+                f"lacuna base: {format_ptbr_num((qual.base_gap_m or 0.0) * 1000.0, 1)} mm",
+            )
+        )
+    with c_m4:
+        coh_ok = bool(obb.coherence_checks.get("is_coherent", False))
+        render_html(
+            render_metric_card(
+                "Coerência numérica",
+                "Aprovada" if coh_ok else "Falhou",
+                f"det(R)={ortho['determinant']:.3f} | orto={ortho['max_ortho_error']:.1e}",
+            )
+        )
+
+    st.markdown("##### Projeção 2D sobre o Plano de Apoio (Fecho Convexo e Retângulo Mínimo)")
+    if not recon_res.object_cloud_filtered.is_empty:
+        fig_2d = create_plane_projection_plotly_figure(
+            cloud=recon_res.object_cloud_filtered,
+            obb=obb,
+        )
+        st.plotly_chart(fig_2d, width="stretch", key="exp_plane_proj_2d")
+
+    col_ref, col_axes = st.columns(2)
+    with col_ref:
+        st.markdown("##### Referencial Local Alinhado ao Plano `(O; u, v, n)`")
+        st.code(
+            f"O (no plano, m): ({frame.origin[0]:+.4f}, {frame.origin[1]:+.4f}, {frame.origin[2]:+.4f})\n"
+            f"u (tangente):    ({frame.u_axis[0]:+.4f}, {frame.u_axis[1]:+.4f}, {frame.u_axis[2]:+.4f})\n"
+            f"v (tangente):    ({frame.v_axis[0]:+.4f}, {frame.v_axis[1]:+.4f}, {frame.v_axis[2]:+.4f})\n"
+            f"n (normal obj.): ({frame.n_axis[0]:+.4f}, {frame.n_axis[1]:+.4f}, {frame.n_axis[2]:+.4f})\n"
+            f"d (m): {frame.plane_d:+.4f} | |n·O+d| = {ortho['origin_plane_residual_m']:.2e} m",
+            language="text",
+        )
+    with col_axes:
+        st.markdown("##### Eixos Ortonormais da Bounding Box 3D")
+        st.code(
+            f"axis_L (Comprimento): ({obb.axis_length[0]:+.4f}, {obb.axis_length[1]:+.4f}, {obb.axis_length[2]:+.4f})\n"
+            f"axis_W (Largura):     ({obb.axis_width[0]:+.4f}, {obb.axis_width[1]:+.4f}, {obb.axis_width[2]:+.4f})\n"
+            f"axis_H (Altura):      ({obb.axis_height[0]:+.4f}, {obb.axis_height[1]:+.4f}, {obb.axis_height[2]:+.4f})\n"
+            f"Centro 3D (m):        ({obb.center_3d_m[0]:+.4f}, {obb.center_3d_m[1]:+.4f}, {obb.center_3d_m[2]:+.4f})\n"
+            f"Base 3D (m):          ({obb.base_center_3d_m[0]:+.4f}, {obb.base_center_3d_m[1]:+.4f}, {obb.base_center_3d_m[2]:+.4f})",
+            language="text",
+        )
+
+    st.markdown("##### Vértices 3D (m) e Projeção 2D")
+    v_rows = []
+    for i in range(8):
+        vx, vy, vz = obb.vertices_3d_m[i]
+        face_lbl = "Base (h=0)" if i < 4 else "Topo (h=H)"
+        if proj_res is not None and proj_res.vertices_valid[i]:
+            uv_txt = f"({proj_res.vertices_2d[i, 0]:.1f}, {proj_res.vertices_2d[i, 1]:.1f}) px"
+            in_txt = "Sim" if proj_res.vertices_in_frame[i] else "Fora do quadro"
+        else:
+            uv_txt = "Inválido"
+            in_txt = "Não"
+        v_rows.append(
+            f"<tr><td>V{i}</td><td>{face_lbl}</td>"
+            f"<td>{vx:+.4f}</td><td>{vy:+.4f}</td><td>{vz:+.4f}</td>"
+            f"<td>{uv_txt}</td><td>{in_txt}</td></tr>"
+        )
+    render_html(
+        "<div style='overflow-x:auto;'><table class='pm-table'>"
+        "<thead><tr><th>Vértice</th><th>Plano</th><th>X (m)</th><th>Y (m)</th><th>Z (m)</th><th>Projeção 2D</th><th>No quadro</th></tr></thead>"
+        f"<tbody>{''.join(v_rows)}</tbody></table></div>"
+    )
+    if proj_res is not None:
+        st.caption(
+            f"Projeção ({proj_res.target_space}): {proj_res.valid_vertex_count}/8 vértices válidos | "
+            f"{proj_res.in_frame_vertex_count}/8 no quadro | {proj_res.drawn_edge_count}/12 arestas desenhadas "
+            f"({proj_res.clipped_edge_count} recortadas, {proj_res.invalid_edge_count} inválidas)."
+        )
+
+    st.markdown("##### Indicadores de Qualidade Dimensional")
+    iq1, iq2, iq3 = st.columns(3)
+    with iq1:
+        st.caption(
+            f"Altura assinada min/máx: {_fmt_pt_opt((qual.min_observed_height_m or 0.0) * 1000.0, 1, ' mm')} / "
+            f"{_fmt_pt_opt((qual.max_observed_height_m or 0.0) * 1000.0, 1, ' mm')}"
+        )
+    with iq2:
+        st.caption(
+            f"Pontos abaixo do plano: {qual.below_plane_count} ({format_ptbr_num(qual.below_plane_pct, 1)}%)"
+        )
+    with iq3:
+        st.caption(
+            f"Cobertura Z na máscara: {_fmt_pt_opt(qual.object_depth_coverage_pct, 1, '%')}"
+        )
+
+    if qual.near_extremity_ratios:
+        ext_txt = " | ".join(f"{k}: {v * 100.0:.1f}%" for k, v in qual.near_extremity_ratios.items())
+        st.caption(f"Fração de pontos próxima às extremidades da OBB: {ext_txt}")
+
+    if qual.robust_comparison is not None:
+        rc = qual.robust_comparison
+        st.markdown(
+            f"##### Comparação Diagnóstica: Extensão Observada vs Percentis (P{rc.lower_percentile:.0f}–P{rc.upper_percentile:.0f})"
+        )
+        names = ("Comprimento", "Largura", "Altura")
+        r_rows = []
+        for idx, ax_name in enumerate(names):
+            r_rows.append(
+                f"<tr><td style='font-weight:600;'>{ax_name}</td>"
+                f"<td>{format_ptbr_num(rc.observed_dimensions_cm[idx], 2)} cm</td>"
+                f"<td>{format_ptbr_num(rc.robust_dimensions_cm[idx], 2)} cm</td>"
+                f"<td>{format_ptbr_num(rc.abs_diff_mm[idx], 2)} mm</td>"
+                f"<td>{format_ptbr_num(rc.rel_diff_pct[idx], 1)}%</td></tr>"
+            )
+        render_html(
+            "<div style='overflow-x:auto;'><table class='pm-table'>"
+            "<thead><tr><th>Eixo</th><th>Observado (oficial)</th><th>Robusto (diagnóstico)</th><th>Δ (mm)</th><th>Δ (%)</th></tr></thead>"
+            f"<tbody>{''.join(r_rows)}</tbody></table></div>"
+        )
+        st.caption(rc.note)
+
+    for warn in meas_res.warnings:
+        st.warning(warn)
+
+    st.caption(qual.note_unobserved_faces)
+
+
 # ============================================================================
-# Expansor Técnico de Visão Computacional (Issues #3 e #4)
+# Expansor Técnico de Visão Computacional (Issues #3, #4 e #5)
 # ============================================================================
 
 
-def _render_cv_pipeline_expander(captured_pair: Optional[StereoPair], pair_label: str) -> None:
-    """Renderiza o expansor técnico de retificação, disparidade, profundidade e reconstrução 3D."""
+def _render_cv_pipeline_expander(captured_pair: Optional[StereoPair], pair_label: str) -> Dict[str, Any]:
+    """Renderiza o expansor técnico e retorna os resultados consolidados para os painéis superiores."""
+    out: Dict[str, Any] = {
+        "rect_res": None,
+        "recon_res": None,
+        "meas_res": None,
+        "proj_res": None,
+        "left_annotated_bgr": None,
+        "right_display_bgr": None,
+        "display_space_label": "Retificada",
+        "error_msg": None,
+        "max_display_pts": 15000,
+    }
     with st.expander("Processamento de visão computacional", expanded=captured_pair is not None):
         render_html("""
         <div style="font-size:0.82rem; color:#94A3B8; margin-bottom:0.85rem;">
-            Pipeline estéreo clássico (Issues #3 e #4): Retificação epipolar → StereoSGBM → Profundidade métrica (Z) →
-            Segmentação 2D → Plano de apoio → Nuvem de pontos 3D filtrada. A Bounding Box 3D e dimensões automáticas pertencem à Issue #5.
+            Pipeline estéreo clássico (Issues #3, #4 e #5): Retificação epipolar → StereoSGBM → Profundidade métrica (Z) →
+            Segmentação 2D → Plano de apoio → Nuvem 3D filtrada → Bounding Box 3D alinhada ao plano → Recomendação de embalagens.
         </div>
         """)
 
@@ -881,7 +1091,7 @@ def _render_cv_pipeline_expander(captured_pair: Optional[StereoPair], pair_label
                 render_html(render_camera_viewport_placeholder("Mapa de Disparidade", "Aguardando par estéreo", kind="disparity"))
             with col_t3:
                 render_html(render_camera_viewport_placeholder("Mapa de Profundidade (Z)", "Aguardando triangulação Q", kind="pointcloud"))
-            return
+            return out
 
         render_html("""
         <div class="pm-card-subtle" style="margin-bottom: 0.75rem; border-left: 3px solid #F59E0B;">
@@ -895,8 +1105,10 @@ def _render_cv_pipeline_expander(captured_pair: Optional[StereoPair], pair_label
 
         calib_files = _list_available_calibration_files()
         if not calib_files:
-            st.warning("Nenhum arquivo de calibração (.npz) encontrado em data/calibration/.")
-            return
+            msg = "Nenhum arquivo de calibração (.npz) encontrado em data/calibration/."
+            st.warning(msg)
+            out["error_msg"] = msg
+            return out
 
         col_cal, col_alpha, col_zd = st.columns([2.2, 1.3, 1.3])
         with col_cal:
@@ -978,22 +1190,26 @@ def _render_cv_pipeline_expander(captured_pair: Optional[StereoPair], pair_label
 
         # Validação explícita dos limites de profundidade (sem correção silenciosa)
         if not (np.isfinite(min_depth_m) and np.isfinite(max_depth_m)) or float(min_depth_m) <= 0.0 or float(min_depth_m) >= float(max_depth_m):
-            st.error(
+            msg = (
                 f"Limites físicos de profundidade Z inconsistentes: "
                 f"mínimo ({min_depth_m:.2f} m) deve ser > 0 e estritamente menor que o máximo ({max_depth_m:.2f} m)."
             )
-            return
+            st.error(msg)
+            out["error_msg"] = msg
+            return out
 
         if use_auto_disp and (
             not (np.isfinite(range_min_z) and np.isfinite(range_max_z))
             or float(range_min_z) <= 0.0
             or float(range_min_z) >= float(range_max_z)
         ):
-            st.error(
+            msg = (
                 f"Limites de profundidade para busca SGBM inconsistentes: "
                 f"Z mín. ({range_min_z:.2f} m) deve ser > 0 e estritamente menor que Z máx. ({range_max_z:.2f} m)."
             )
-            return
+            st.error(msg)
+            out["error_msg"] = msg
+            return out
 
         # Controles da Issue #4 (Sessão, Segmentação, Plano de Apoio e Filtragem 3D)
         img_h, img_w = captured_pair.left.shape[:2]
@@ -1010,6 +1226,29 @@ def _render_cv_pipeline_expander(captured_pair: Optional[StereoPair], pair_label
             img_width=img_w,
             img_height=img_h,
         )
+        out["max_display_pts"] = max_display_pts
+
+        # Controles da Issue #5 (Projeção da OBB e comparação robusta)
+        st.markdown("#### Bounding Box 3D e Projeção (Issue #5)")
+        c_o5_1, c_o5_2, c_o5_3, c_o5_4 = st.columns([2.0, 1.2, 1.0, 1.0])
+        with c_o5_1:
+            proj_space_label = st.selectbox(
+                "Projeção da Bounding Box 3D:",
+                options=["Imagem esquerda retificada (P1)", "Imagem esquerda original (R1ᵀ + K, D)"],
+                index=0,
+                key="meas_proj_space",
+            )
+        use_original_proj = proj_space_label.startswith("Imagem esquerda original")
+        out["display_space_label"] = "Original" if use_original_proj else "Retificada"
+        with c_o5_2:
+            st.markdown("<div style='height: 27px;'></div>", unsafe_allow_html=True)
+            show_obb_labels = st.checkbox("Exibir rótulos C/L/A", value=True, key="meas_show_labels")
+        with c_o5_3:
+            st.markdown("<div style='height: 27px;'></div>", unsafe_allow_html=True)
+            compute_robust = st.checkbox("Comparar percentis", value=True, key="meas_compute_robust")
+        with c_o5_4:
+            p_low = st.number_input("P inf. (%):", 0.0, 20.0, 2.0, 0.5, disabled=not compute_robust, key="meas_p_low")
+            p_high = st.number_input("P sup. (%):", 80.0, 100.0, 98.0, 0.5, disabled=not compute_robust, key="meas_p_high")
 
         # Execução do pipeline com cache de mapas em session_state
         if "stereo_rectifier" not in st.session_state or st.session_state["stereo_rectifier"] is None:
@@ -1021,6 +1260,10 @@ def _render_cv_pipeline_expander(captured_pair: Optional[StereoPair], pair_label
             rect_cfg = RectificationConfig(alpha=alpha_val, zero_disparity=zero_disp)
             rect_res: RectificationResult = rectifier.rectify_stereo_pair(captured_pair, calib, config=rect_cfg)
             maps = rect_res.maps
+            out["rect_res"] = rect_res
+            out["right_display_bgr"] = (
+                captured_pair.right if use_original_proj else rect_res.right_rectified
+            )
 
             if use_auto_disp:
                 range_est = estimate_disparity_range(
@@ -1076,11 +1319,15 @@ def _render_cv_pipeline_expander(captured_pair: Optional[StereoPair], pair_label
                 pair_id=pair_label,
             )
         except Exception as exc:
-            st.error(f"Falha no processamento estéreo: {exc}")
-            return
+            msg = f"Falha no processamento estéreo: {exc}"
+            st.error(msg)
+            out["error_msg"] = msg
+            return out
 
-        # Execução do pipeline da Issue #4 (mantém abas da Issue #3 acessíveis mesmo em erro recuperável)
+        # Execução do pipeline da Issue #4 + Issue #5
         recon_res: Optional[ReconstructionResult] = None
+        meas_res: Optional[MeasurementResult] = None
+        proj_res: Optional[BoundingBoxProjectionResult] = None
         recon_error_msg: Optional[str] = None
         try:
             recon_cfg.bounds = PointCloudBounds(
@@ -1147,8 +1394,60 @@ def _render_cv_pipeline_expander(captured_pair: Optional[StereoPair], pair_label
                         recon_res.plane_result.failure_reason
                         or "Não foi possível salvar: estimação do plano pelo tabuleiro falhou."
                     )
+
+            meas_cfg = MeasurementConfig(
+                compute_robust_comparison=bool(compute_robust),
+                robust_lower_percentile=float(p_low),
+                robust_upper_percentile=float(p_high),
+            )
+            pkg_params = PackagingParams(
+                margin_per_face_cm=float(st.session_state.get("margin_per_face", DEFAULT_MARGIN_PER_FACE)),
+                wall_thickness_cm=float(st.session_state.get("wall_thickness", DEFAULT_WALL_THICKNESS)),
+                min_occupancy_threshold_pct=float(
+                    st.session_state.get("min_occupancy_threshold", DEFAULT_MIN_OCCUPANCY_THRESHOLD)
+                ),
+            )
+            meas_res = measure_object_from_reconstruction(
+                reconstruction=recon_res,
+                measurement_config=meas_cfg,
+                packaging_params=pkg_params,
+                run_recommendation=True,
+                is_synthetic=False,
+                is_offline_diagnostic=True,
+            )
+
+            if meas_res.success and meas_res.bounding_box is not None:
+                if use_original_proj:
+                    proj_res = project_bounding_box_to_original_left(
+                        obb=meas_res.bounding_box,
+                        R1=maps.R1,
+                        K_left=calib.left_camera.camera_matrix,
+                        D_left=calib.left_camera.dist_coeffs,
+                        image_size=maps.image_size,
+                    )
+                    base_left = captured_pair.left
+                else:
+                    proj_res = project_bounding_box_to_rectified_left(
+                        obb=meas_res.bounding_box,
+                        P1=maps.P1,
+                        image_size=maps.image_size,
+                    )
+                    base_left = rect_res.left_rectified
+
+                out["left_annotated_bgr"] = render_bounding_box_projection(
+                    image_bgr=base_left,
+                    obb=meas_res.bounding_box,
+                    projection=proj_res,
+                    show_labels=bool(show_obb_labels),
+                    tag_text="OBB 3D (Nao validado fisicamente)",
+                )
+
+            out["recon_res"] = recon_res
+            out["meas_res"] = meas_res
+            out["proj_res"] = proj_res
         except Exception as exc:
-            recon_error_msg = f"Falha na segmentação/reconstrução 3D: {exc}"
+            recon_error_msg = f"Falha na reconstrução/medição 3D: {exc}"
+            out["error_msg"] = recon_error_msg
 
         if range_est is not None and range_est.clipped_to_max_range and range_est.clipping_warning:
             st.warning(range_est.clipping_warning)
@@ -1160,13 +1459,14 @@ def _render_cv_pipeline_expander(captured_pair: Optional[StereoPair], pair_label
                 "Isso indica provável movimentação física das câmeras entre a sessão desta captura e a calibração carregada."
             )
 
-        sub_orig, sub_epi, sub_disp, sub_depth, sub_seg, sub_cloud, sub_qual, sub_diag = st.tabs([
+        sub_orig, sub_epi, sub_disp, sub_depth, sub_seg, sub_cloud, sub_obb, sub_qual, sub_diag = st.tabs([
             "Originais e Retificadas",
             "Alinhamento Epipolar",
             "Mapa de Disparidade",
             "Mapa de Profundidade (Z)",
             "Segmentação do Objeto",
             "Nuvem 3D e Plano",
+            "Bounding Box 3D (Issue #5)",
             "Qualidade da Reconstrução",
             "Métricas de Diagnóstico",
         ])
@@ -1261,9 +1561,12 @@ def _render_cv_pipeline_expander(captured_pair: Optional[StereoPair], pair_label
         _render_issue4_tabs(
             sub_seg=sub_seg,
             sub_cloud=sub_cloud,
+            sub_obb=sub_obb,
             sub_qual=sub_qual,
             rect_res=rect_res,
             recon_res=recon_res,
+            meas_res=meas_res,
+            proj_res=proj_res,
             recon_error_msg=recon_error_msg,
             max_display_points=max_display_pts,
         )
@@ -1311,6 +1614,8 @@ def _render_cv_pipeline_expander(captured_pair: Optional[StereoPair], pair_label
                     )
                 st.code("\n".join(cfg_lines), language="text")
 
+    return out
+
 
 # ============================================================================
 # Página Principal
@@ -1343,34 +1648,8 @@ def render_measure_page() -> None:
         captured_pair: Optional[StereoPair] = st.session_state.get("captured_pair")
         pair_label: str = st.session_state.get("captured_pair_label", "Par capturado")
 
-        # Exibição dos painéis das câmeras
-        if captured_pair is not None:
-            col_l, col_r = st.columns(2)
-            rgb_l = cv2.cvtColor(captured_pair.left, cv2.COLOR_BGR2RGB)
-            rgb_r = cv2.cvtColor(captured_pair.right, cv2.COLOR_BGR2RGB)
-
-            res_l = f"{captured_pair.left_resolution[0]} × {captured_pair.left_resolution[1]}"
-            res_r = f"{captured_pair.right_resolution[0]} × {captured_pair.right_resolution[1]}"
-
-            with col_l:
-                render_html(f"""
-                <div style="display:flex; justify-content:space-between; font-size:0.8rem; margin-bottom:4px;">
-                    <span style="font-weight:600;">Câmera Esquerda (Referência)</span>
-                    <span style="color:#38BDF8; font-weight:600;">● {pair_label} ({res_l})</span>
-                </div>
-                """)
-                st.image(rgb_l, width="stretch")
-
-            with col_r:
-                render_html(f"""
-                <div style="display:flex; justify-content:space-between; font-size:0.8rem; margin-bottom:4px;">
-                    <span style="font-weight:600;">Câmera Direita (Auxiliar)</span>
-                    <span style="color:#38BDF8; font-weight:600;">● {pair_label} ({res_r})</span>
-                </div>
-                """)
-                st.image(rgb_r, width="stretch")
-        else:
-            render_live_camera_pair()
+        # Contêiner superior reservado aos painéis de imagem (preenchido após pipeline)
+        top_viewports = st.container()
 
         # Espaçamento vertical entre os painéis de câmera e os botões
         render_html("<div style='margin-top: 16px;'></div>")
@@ -1402,7 +1681,7 @@ def render_measure_page() -> None:
             if captured_pair is not None:
                 render_html(f"""
                 <div style="font-size:0.85rem; color:#38BDF8; padding:8px 0;">
-                    Par ativo (<code>{pair_label}</code>) disponível para inspeção no expansor técnico abaixo.
+                    Par ativo (<code>{html.escape(pair_label)}</code>) processado automaticamente abaixo.
                 </div>
                 """)
             elif cam_active:
@@ -1453,39 +1732,203 @@ def render_measure_page() -> None:
                         st.session_state["captured_pair_label"] = chosen_pid
                         st.rerun()
 
-        if captured_pair is not None:
-            render_html("""
-            <div class="pm-card-subtle" style="margin-top: 12px; margin-bottom: 16px;">
-                <div style="font-weight: 600; color: #F1F5F9; font-size: 0.85rem; margin-bottom: 2px;">
-                    Medição dimensional automática ainda não implementada (Issue #5)
-                </div>
-                <div style="color: #94A3B8; font-size: 0.8rem; line-height: 1.4;">
-                    A retificação, disparidade, profundidade, segmentação, plano de apoio e nuvem 3D já estão disponíveis
-                    no expansor <strong>Processamento de visão computacional</strong> abaixo.
-                    A estimativa da Bounding Box 3D e dimensões externas automáticas pertencem à Issue #5.
-                    Para testar o recomendador de embalagens, utilize a aba <strong>Demonstração Manual</strong>.
-                </div>
-            </div>
-            """)
-
-        # Espaçamento vertical antes dos indicadores dimensionais
-        render_html("<div style='margin-top: 20px;'></div>")
-        st.markdown("### Indicadores Dimensionais")
-        c1, c2, c3, c4 = st.columns(4)
-        with c1:
-            render_html(render_metric_card("Comprimento", "—", "aguardando Bounding Box 3D (Issue #5)"))
-        with c2:
-            render_html(render_metric_card("Largura", "—", "aguardando Bounding Box 3D (Issue #5)"))
-        with c3:
-            render_html(render_metric_card("Altura", "—", "aguardando Bounding Box 3D (Issue #5)"))
-        with c4:
-            render_html(render_metric_card("Volume Delimitador", "—", "caixa delimitadora 3D (Issue #5)"))
+        # Contêiner superior de resultados (dimensões, recomendação e nuvem 3D)
+        top_results = st.container()
 
         # Espaçamento vertical antes da seção técnica
         render_html("<div style='margin-top: 24px;'></div>")
 
-        # Expansor técnico com o pipeline da Issue #3
-        _render_cv_pipeline_expander(captured_pair, pair_label)
+        # Expansor técnico (executa pipeline completo Issues #3, #4 e #5)
+        pipeline_out = _render_cv_pipeline_expander(captured_pair, pair_label)
+        rect_res: Optional[RectificationResult] = pipeline_out["rect_res"]
+        recon_res: Optional[ReconstructionResult] = pipeline_out["recon_res"]
+        meas_res: Optional[MeasurementResult] = pipeline_out["meas_res"]
+        left_annotated_bgr: Optional[np.ndarray] = pipeline_out["left_annotated_bgr"]
+        right_display_bgr: Optional[np.ndarray] = pipeline_out["right_display_bgr"]
+        disp_space: str = pipeline_out["display_space_label"]
+        err_msg: Optional[str] = pipeline_out["error_msg"]
+        max_disp_pts: int = pipeline_out["max_display_pts"]
+
+        # Preenchimento dos painéis de câmera no topo
+        with top_viewports:
+            if captured_pair is None:
+                render_live_camera_pair()
+            else:
+                col_l, col_r = st.columns(2)
+                if meas_res is not None and meas_res.success and left_annotated_bgr is not None:
+                    left_show_bgr = left_annotated_bgr
+                    left_status_txt = f"OBB 3D ({disp_space})"
+                    left_status_col = "#10B981"
+                elif rect_res is not None and disp_space == "Retificada":
+                    left_show_bgr = rect_res.left_rectified
+                    left_status_txt = f"{pair_label} (Retificada — sem OBB)"
+                    left_status_col = "#F59E0B"
+                else:
+                    left_show_bgr = captured_pair.left
+                    left_status_txt = f"{pair_label} (Original — sem OBB)"
+                    left_status_col = "#F59E0B"
+
+                if right_display_bgr is not None:
+                    right_show_bgr = right_display_bgr
+                    right_space_txt = disp_space
+                else:
+                    right_show_bgr = captured_pair.right
+                    right_space_txt = "Original"
+
+                res_l = f"{left_show_bgr.shape[1]} × {left_show_bgr.shape[0]}"
+                res_r = f"{right_show_bgr.shape[1]} × {right_show_bgr.shape[0]}"
+
+                with col_l:
+                    render_html(f"""
+                    <div style="display:flex; justify-content:space-between; font-size:0.8rem; margin-bottom:4px;">
+                        <span style="font-weight:600;">Câmera Esquerda (Referência)</span>
+                        <span style="color:{left_status_col}; font-weight:600;">● {html.escape(left_status_txt)} ({res_l})</span>
+                    </div>
+                    """)
+                    st.image(cv2.cvtColor(left_show_bgr, cv2.COLOR_BGR2RGB), width="stretch")
+
+                with col_r:
+                    render_html(f"""
+                    <div style="display:flex; justify-content:space-between; font-size:0.8rem; margin-bottom:4px;">
+                        <span style="font-weight:600;">Câmera Direita (Auxiliar)</span>
+                        <span style="color:#38BDF8; font-weight:600;">● {html.escape(pair_label)} ({right_space_txt}, {res_r})</span>
+                    </div>
+                    """)
+                    st.image(cv2.cvtColor(right_show_bgr, cv2.COLOR_BGR2RGB), width="stretch")
+
+        # Preenchimento dos indicadores dimensionais, recomendação e nuvem 3D no topo
+        with top_results:
+            render_html("<div style='margin-top: 16px;'></div>")
+
+            if captured_pair is None:
+                st.markdown("### Indicadores Dimensionais")
+                c1, c2, c3, c4 = st.columns(4)
+                with c1:
+                    render_html(render_metric_card("Comprimento", "—", "aguardando captura estéreo"))
+                with c2:
+                    render_html(render_metric_card("Largura", "—", "aguardando captura estéreo"))
+                with c3:
+                    render_html(render_metric_card("Altura", "—", "aguardando captura estéreo"))
+                with c4:
+                    render_html(render_metric_card("Volume Delimitador", "—", "caixa delimitadora 3D"))
+            elif err_msg is not None:
+                st.error(err_msg)
+                st.markdown("### Indicadores Dimensionais")
+                c1, c2, c3, c4 = st.columns(4)
+                with c1:
+                    render_html(render_metric_card("Comprimento", "—", "erro no processamento"))
+                with c2:
+                    render_html(render_metric_card("Largura", "—", "erro no processamento"))
+                with c3:
+                    render_html(render_metric_card("Altura", "—", "erro no processamento"))
+                with c4:
+                    render_html(render_metric_card("Volume Delimitador", "—", "erro no processamento"))
+            elif meas_res is None or not meas_res.success or meas_res.bounding_box is None:
+                reasons = meas_res.blocking_reasons if meas_res is not None else ["Resultado de medição indisponível."]
+                reasons_li = "".join(f"<li>{html.escape(r)}</li>" for r in reasons)
+                render_html(f"""
+                <div class="pm-card" style="border-left: 4px solid #EF4444; margin-bottom: 1rem;">
+                    <div style="font-weight: 700; color: #F87171; font-size: 0.95rem;">
+                        Medição automática e recomendação bloqueadas
+                    </div>
+                    <div style="color: #CBD5E1; font-size: 0.82rem; margin-top: 0.25rem;">
+                        Dimensões e embalagens de capturas anteriores não são reutilizadas quando a reconstrução atual é inelegível ou degenerada.
+                    </div>
+                    <ul style="margin: 0.45rem 0 0 1.2rem; color: #FCA5A5; font-size: 0.82rem;">{reasons_li}</ul>
+                </div>
+                """)
+                st.markdown("### Indicadores Dimensionais")
+                c1, c2, c3, c4 = st.columns(4)
+                with c1:
+                    render_html(render_metric_card("Comprimento", "—", "medição bloqueada"))
+                with c2:
+                    render_html(render_metric_card("Largura", "—", "medição bloqueada"))
+                with c3:
+                    render_html(render_metric_card("Altura", "—", "medição bloqueada"))
+                with c4:
+                    render_html(render_metric_card("Volume Delimitador", "—", "medição bloqueada"))
+
+                if recon_res is not None and not recon_res.object_cloud_filtered.is_empty:
+                    st.markdown("### Nuvem de Pontos 3D (Diagnóstico)")
+                    fig_diag, _ = create_point_cloud_plotly_figure(
+                        primary_cloud=recon_res.object_cloud_filtered,
+                        primary_name="Objeto filtrado (diagnóstico)",
+                        plane=recon_res.plane_result.plane if recon_res.plane_result.success else None,
+                        show_plane=recon_res.plane_result.success,
+                        color_mode="height_above_plane" if recon_res.plane_result.success else "rgb",
+                        max_display_points=max_disp_pts,
+                        title="Nuvem 3D Diagnóstica (medição bloqueada)",
+                    )
+                    st.plotly_chart(fig_diag, width="stretch", key="top_cloud_3d_blocked")
+            else:
+                obb = meas_res.bounding_box
+                render_html(f"""
+                <div class="pm-card-subtle" style="border-left: 4px solid #F59E0B; margin-bottom: 1rem;">
+                    <div style="font-weight: 700; color: #F1F5F9; font-size: 0.9rem;">
+                        Medição 3D concluída — Diagnóstico offline / NÃO validada fisicamente (Issue #8)
+                    </div>
+                    <div style="color: #CBD5E1; font-size: 0.8rem; margin-top: 0.25rem; line-height: 1.4;">
+                        {html.escape(meas_res.disclaimer)}
+                        Compatibilidade física declarada: <code>{html.escape(meas_res.physical_compatibility_status)}</code>.
+                    </div>
+                </div>
+                """)
+
+                st.markdown("### Indicadores Dimensionais")
+                c1, c2, c3, c4 = st.columns(4)
+                with c1:
+                    render_html(render_metric_card("Comprimento", format_dim(obb.length_cm), "maior dimensão na base (plano)"))
+                with c2:
+                    render_html(render_metric_card("Largura", format_dim(obb.width_cm), "menor dimensão na base (plano)"))
+                with c3:
+                    render_html(render_metric_card("Altura", format_dim(obb.height_cm), "perpendicular ao plano (h=0)"))
+                with c4:
+                    render_html(
+                        render_metric_card(
+                            "Volume Delimitador",
+                            format_liters(obb.bounding_volume_liters),
+                            f"{format_ptbr_num(obb.bounding_volume_cm3, 0)} cm³ (volume OBB)",
+                        )
+                    )
+
+                for warn in meas_res.warnings:
+                    st.warning(warn)
+
+                if meas_res.recommendation is not None:
+                    rec = meas_res.recommendation
+                    render_html("<div style='margin-top: 16px;'></div>")
+                    st.markdown("### Recomendação de Embalagem")
+                    st.caption(
+                        f"Contexto: `{meas_res.recommendation_context}` — recomendação de diagnóstico baseada na OBB "
+                        "observada (não constitui medição física validada)."
+                    )
+                    render_recommended_card_refactored(rec.recommended, rec.has_compatible)
+                    render_html("<div style='margin-top: 16px;'></div>")
+                    st.markdown("### Comparação de Todas as Embalagens")
+                    render_comparison_table_custom(rec.evaluations)
+                    render_html(f"""
+                    <div style="font-size: 0.75rem; color: #94A3B8; margin-top: 0.6rem; line-height: 1.4;">
+                        * <strong>Hipótese de projeto:</strong> Espaço interno útil estimado deduzindo {format_ptbr_num(rec.wall_thickness)} cm por parede.
+                        Margem de segurança configurada: {format_ptbr_num(rec.margin_per_face)} cm por face (aplicada uma única vez).
+                        Preços de referência avulsos oficiais não incluem tarifas de postagem.
+                    </div>
+                    """)
+
+                if recon_res is not None and not recon_res.object_cloud_filtered.is_empty:
+                    render_html("<div style='margin-top: 16px;'></div>")
+                    st.markdown("### Nuvem de Pontos 3D, Bounding Box e Plano de Apoio")
+                    fig_top, _ = create_point_cloud_plotly_figure(
+                        primary_cloud=recon_res.object_cloud_filtered,
+                        primary_name="Objeto filtrado",
+                        plane=recon_res.plane_result.plane if recon_res.plane_result.success else None,
+                        show_plane=recon_res.plane_result.success,
+                        color_mode="height_above_plane" if recon_res.plane_result.success else "rgb",
+                        max_display_points=max_disp_pts,
+                        title="Nuvem 3D + Bounding Box 3D + Plano de Apoio (m)",
+                        bounding_box=obb,
+                        show_bounding_box=True,
+                    )
+                    st.plotly_chart(fig_top, width="stretch", key="top_cloud_3d_measured")
 
     # ------------------------------------------------------------------------
     # ABA 2: Demonstração Manual
