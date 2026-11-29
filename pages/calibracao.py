@@ -1,9 +1,9 @@
 """Painel de calibração geométrica estéreo do PackMeasure.
 
 Fornece interface para configuração do tabuleiro de calibração, aquisição
-interativa de pares estéreo validados, galeria de inspeção e remoção de capturas,
+interativa de pares estéreo validados, galeria de inspeção com seleção ativa de pares,
 otimização dos parâmetros intrínsecos e extrínsecos (método de Zhang e CALIB_FIX_INTRINSIC),
-avaliação técnica de métricas de qualidade (RMS, baseline, erros epipolares, outliers)
+avaliação técnica de métricas de qualidade (RMS, baseline, erros epipolares corrigidos, outliers)
 e persistência em disco.
 """
 
@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Set
 
 import cv2
 import numpy as np
@@ -93,6 +93,23 @@ def render_calibration_page() -> None:
     # Carrega lista atual de pares salvos
     saved_pairs = list_saved_calibration_pairs(PAIRS_DIR)
     num_saved_pairs = len(saved_pairs)
+    all_pair_ids = [p["pair_id"] for p in saved_pairs]
+
+    # Estado de seleção de pares para calibração (permite excluir pares do treino sem apagá-los)
+    if "selected_calib_pairs" not in st.session_state:
+        st.session_state["selected_calib_pairs"] = all_pair_ids.copy()
+    else:
+        # Mantém apenas IDs que realmente existem no disco
+        st.session_state["selected_calib_pairs"] = [
+            pid for pid in st.session_state["selected_calib_pairs"] if pid in all_pair_ids
+        ]
+        # Se novos pares forem adicionados, inclui-os por padrão
+        for pid in all_pair_ids:
+            if pid not in st.session_state["selected_calib_pairs"]:
+                st.session_state["selected_calib_pairs"].append(pid)
+
+    selected_pairs_set: Set[str] = set(st.session_state["selected_calib_pairs"])
+    num_selected_pairs = len(selected_pairs_set)
 
     # Estado de calibração ativa
     calib_res: Optional[StereoCalibrationResult] = st.session_state.get("calibration_result")
@@ -107,7 +124,7 @@ def render_calibration_page() -> None:
     # 1. Indicador de Etapas do Pipeline (Dinâmico)
     # ------------------------------------------------------------------------
     step2_color = "#14B8A6" if num_saved_pairs >= 10 else ("#F59E0B" if num_saved_pairs > 0 else "#64748B")
-    step2_sub = f"{num_saved_pairs} pares coletados"
+    step2_sub = f"{num_selected_pairs} ativos ({num_saved_pairs} salvos)"
 
     step3_color = "#14B8A6" if calib_res is not None else "#64748B"
     step3_sub = "Concluída" if calib_res is not None else "Pendente"
@@ -124,7 +141,7 @@ def render_calibration_page() -> None:
         </div>
         <div style="flex: 1; min-width: 130px; background: #1E293B; border-top: 3px solid {step2_color}; padding: 8px 12px; border-radius: 4px;">
             <div style="font-size: 0.7rem; color: {step2_color}; font-weight: 700; text-transform: uppercase;">Etapa 2</div>
-            <div style="font-size: 0.82rem; font-weight: 600; color: #CBD5E1;">Captura</div>
+            <div style="font-size: 0.82rem; font-weight: 600; color: #CBD5E1;">Captura & Seleção</div>
             <div style="font-size: 0.7rem; color: #94A3B8;">{step2_sub}</div>
         </div>
         <div style="flex: 1; min-width: 130px; background: #1E293B; border-top: 3px solid {step3_color}; padding: 8px 12px; border-radius: 4px;">
@@ -247,7 +264,7 @@ def render_calibration_page() -> None:
 
     render_html("<div style='margin-top: 16px;'></div>")
 
-    # Painel de meta e barra de progresso
+    # Painel de meta e amostragem
     with st.container(border=True):
         st.markdown(
             '<div style="font-weight: 600; font-size: 0.88rem; color: #F1F5F9; margin-bottom: 6px;">'
@@ -258,14 +275,20 @@ def render_calibration_page() -> None:
 
         col_prog1, col_prog2 = st.columns([1, 2])
         with col_prog1:
-            render_html(render_metric_card("Pares Coletados", f"{num_saved_pairs}", "dataset salvo em disco"))
+            render_html(
+                render_metric_card(
+                    "Pares Ativos",
+                    f"{num_selected_pairs} / {num_saved_pairs}",
+                    "selecionados para calibração",
+                )
+            )
 
         with col_prog2:
             target_pairs = st.slider("Meta de amostragem:", min_value=10, max_value=60, value=30, step=5)
-            prog_percent = min(1.0, num_saved_pairs / target_pairs)
+            prog_percent = min(1.0, num_selected_pairs / target_pairs)
             st.progress(
                 prog_percent,
-                text=f"Progresso: {num_saved_pairs} de {target_pairs} pares ({format_ptbr_num(prog_percent * 100, 0)}%)",
+                text=f"Progresso: {num_selected_pairs} de {target_pairs} pares ativos ({format_ptbr_num(prog_percent * 100, 0)}%)",
             )
 
         render_html("""
@@ -304,20 +327,19 @@ def render_calibration_page() -> None:
 
     with b3:
         btn_calibrate = st.button(
-            "⚙️ Calibrar sistema estéreo",
+            "⚙️ Calibrar com pares ativos",
             width="stretch",
-            disabled=(num_saved_pairs < 3),
-            help="Executa a calibração monocular de cada câmera e a calibração estéreo da pose relativa (mínimo 3 pares).",
+            disabled=(num_selected_pairs < 3),
+            help="Executa a calibração com os pares selecionados, funcionando offline mesmo com câmeras desconectadas.",
         )
 
     # ------------------------------------------------------------------------
-    # Processamento de Captura / Teste de Detecção
+    # Processamento de Captura / Teste de Detecção (Online)
     # ------------------------------------------------------------------------
     if btn_capture or btn_test_detect:
         cam: Optional[StereoCameraCapture] = st.session_state.get("stereo_camera")
         if cam is not None and cam.is_opened:
             try:
-                # Faz leitura sincronizada com descarte de frame residual
                 pair = cam.read(flush_buffer=True)
                 res = detect_stereo_corners(
                     pair.left,
@@ -331,8 +353,9 @@ def render_calibration_page() -> None:
 
                 if res.is_valid:
                     if btn_capture:
-                        # Salva o par estéreo em data/calibration/pairs/
-                        save_calibration_pair_to_disk(pair, directory=PAIRS_DIR)
+                        _, _, pid = save_calibration_pair_to_disk(pair, directory=PAIRS_DIR)
+                        if pid not in st.session_state["selected_calib_pairs"]:
+                            st.session_state["selected_calib_pairs"].append(pid)
                         st.toast("Par de calibração capturado e validado com sucesso!", icon="✅")
                         st.rerun()
                     else:
@@ -365,24 +388,25 @@ def render_calibration_page() -> None:
                     st.image(rgb_annot_r, width="stretch")
 
     # ------------------------------------------------------------------------
-    # Execução da Otimização de Calibração
+    # Execução da Otimização de Calibração (100% Offline e compatível com subconjuntos)
     # ------------------------------------------------------------------------
     if btn_calibrate:
-        if num_saved_pairs < 3:
-            st.warning("São necessários no mínimo 3 pares de calibração para estimar a pose estéreo.")
+        if num_selected_pairs < 3:
+            st.warning("São necessários no mínimo 3 pares selecionados para estimar a pose estéreo.")
         else:
-            with st.spinner("Executando calibração individual e estéreo... Isso pode levar alguns segundos."):
+            with st.spinner("Executando calibração estéreo offline com os pares selecionados..."):
                 try:
                     objp = chessboard_config.generate_object_points()
                     objpoints_list = []
                     imgpoints_left = []
                     imgpoints_right = []
                     valid_ids = []
-                    detected_corners_history = []
                     img_size: Optional[tuple[int, int]] = None
 
-                    # Processa cada par salvo
-                    for item in saved_pairs:
+                    # Filtra apenas pares selecionados
+                    pairs_to_calibrate = [p for p in saved_pairs if p["pair_id"] in selected_pairs_set]
+
+                    for item in pairs_to_calibrate:
                         l_img = cv2.imread(str(item["left_path"]))
                         r_img = cv2.imread(str(item["right_path"]))
                         if l_img is None or r_img is None:
@@ -405,7 +429,6 @@ def render_calibration_page() -> None:
                             imgpoints_left.append(s_res.left.corners)
                             imgpoints_right.append(s_res.right.corners)
                             valid_ids.append(item["pair_id"])
-                            detected_corners_history.append(s_res.left.corners)
 
                     if len(objpoints_list) < 3 or img_size is None:
                         st.error(
@@ -422,7 +445,7 @@ def render_calibration_page() -> None:
                             pair_ids=valid_ids,
                             fix_intrinsic=True,
                         )
-                        # Salva automaticamente em disco
+                        # Salva automaticamente em data/calibration/stereo_calibration.npz
                         calib_res.save(DEFAULT_CALIB_FILE)
                         st.session_state["calibration_result"] = calib_res
                         st.toast("Calibração estéreo calculada e salva com sucesso!", icon="🎉")
@@ -433,32 +456,62 @@ def render_calibration_page() -> None:
                     logger.error("Erro na calibração estéreo: %s", exc)
 
     # ------------------------------------------------------------------------
-    # Galeria dos Pares Coletados
+    # Galeria dos Pares Coletados e Seleção de Subconjuntos
     # ------------------------------------------------------------------------
-    with st.expander(f"Galeria de Pares Coletados ({num_saved_pairs} pares em disco)", expanded=False):
+    with st.expander(
+        f"Galeria de Pares e Seleção para Calibração ({num_selected_pairs} ativos de {num_saved_pairs} salvos)",
+        expanded=False,
+    ):
         if not saved_pairs:
             st.caption("Nenhum par salvo em data/calibration/pairs/ ainda.")
         else:
-            st.markdown(
-                "<div style='font-size:0.8rem; color:#94A3B8; margin-bottom:10px;'>"
-                "Inspecione ou remova pares problemáticos ou desfocados para manter alta qualidade no conjunto."
-                "</div>",
-                unsafe_allow_html=True,
-            )
+            col_sel_all, col_desel_all, col_sel_info = st.columns([1, 1, 2])
+            with col_sel_all:
+                if st.button("Selecionar todos", width="stretch"):
+                    st.session_state["selected_calib_pairs"] = all_pair_ids.copy()
+                    st.rerun()
+            with col_desel_all:
+                if st.button("Desmarcar todos", width="stretch"):
+                    st.session_state["selected_calib_pairs"] = []
+                    st.rerun()
+            with col_sel_info:
+                st.caption(
+                    "Desmarque pares específicos para testar calibrações independentes sem apagar os arquivos."
+                )
 
-            # Exibe até 10 por linha em formato de cards
+            st.markdown("<hr style='margin: 8px 0; border-color: #334155;'/>", unsafe_allow_html=True)
+
             for item in saved_pairs:
                 pid = item["pair_id"]
-                col_g1, col_g2, col_g3, col_g4 = st.columns([1.5, 2.5, 2.5, 1])
+                is_active = pid in selected_pairs_set
+                col_g0, col_g1, col_g2, col_g3, col_g4 = st.columns([0.5, 1.5, 2.5, 2.5, 1])
+
+                with col_g0:
+                    chk = st.checkbox("", value=is_active, key=f"chk_{pid}")
+                    if chk != is_active:
+                        if chk:
+                            if pid not in st.session_state["selected_calib_pairs"]:
+                                st.session_state["selected_calib_pairs"].append(pid)
+                        else:
+                            if pid in st.session_state["selected_calib_pairs"]:
+                                st.session_state["selected_calib_pairs"].remove(pid)
+                        st.rerun()
+
                 with col_g1:
-                    st.caption(f"**{pid}**")
+                    status_badge = "<span style='color: #10B981; font-weight: 600;'>Ativo</span>" if is_active else "<span style='color: #64748B;'>Inativo</span>"
+                    st.markdown(f"**{pid}**<br/>{status_badge}", unsafe_allow_html=True)
+
                 with col_g2:
                     st.image(str(item["left_path"]), caption="Esq.", width="stretch")
+
                 with col_g3:
                     st.image(str(item["right_path"]), caption="Dir.", width="stretch")
+
                 with col_g4:
                     if st.button("🗑️ Excluir", key=f"del_{pid}", width="stretch"):
                         delete_saved_calibration_pair(pid, PAIRS_DIR)
+                        if pid in st.session_state["selected_calib_pairs"]:
+                            st.session_state["selected_calib_pairs"].remove(pid)
                         st.toast(f"Par {pid} excluído.", icon="🗑️")
                         st.rerun()
 
@@ -487,18 +540,24 @@ def render_calibration_page() -> None:
 
         render_html("<div style='margin-top: 14px;'></div>")
 
-        # Avaliação de qualidade e orientações
-        quality_level = "Alta Precisão" if calib_res.stereo_rms < 0.6 else ("Aceitável" if calib_res.stereo_rms < 1.0 else "Requer Atenção")
+        # Avaliação de qualidade geométrica e orientações com referências heurísticas
+        quality_level = "Alta Congruência" if calib_res.stereo_rms < 0.6 else ("Aceitável" if calib_res.stereo_rms < 1.0 else "Requer Atenção")
         quality_color = "#10B981" if calib_res.stereo_rms < 0.6 else ("#F59E0B" if calib_res.stereo_rms < 1.0 else "#EF4444")
+        method_label = "Corrigido (desdistorção P=K)" if calib_res.epipolar_method == "undistorted_pinhole" else "LEGADO (distorcido)"
 
         render_html(f"""
         <div style="background:{COLOR_BG_CARD}; border-left: 4px solid {quality_color}; border-radius: 4px; padding: 10px 14px; margin-bottom: 1rem; font-size: 0.82rem;">
             <div style="font-weight: 600; color: {quality_color}; margin-bottom: 2px;">
-                Avaliação de Qualidade: {quality_level} (Erro Epipolar Médio: {calib_res.mean_epipolar_error:.3f} px)
+                Avaliação Heurística de Qualidade Geométrica: {quality_level}
             </div>
-            <div style="color: #94A3B8;">
-                • Valores de referência: RMS &lt; 0.60 px indica excelente congruência geométrica; RMS &lt; 1.00 px é adequado para medição industrial.<br/>
-                • Baseline físico estimado: <b>{calib_res.baseline_cm:.2f} cm</b>. Calibração realizada com <b>{calib_res.num_pairs} pares</b>.
+            <div style="color: #94A3B8; line-height: 1.45;">
+                • <b>Métricas Epipolares ({method_label}):</b> Média = <b>{calib_res.mean_epipolar_error:.3f} px</b> |
+                  Mediana = <b>{calib_res.median_epipolar_error:.3f} px</b> |
+                  P95 = <b>{calib_res.p95_epipolar_error:.3f} px</b> |
+                  Máx = <b>{calib_res.max_epipolar_error:.3f} px</b>.<br/>
+                • <b>Baseline físico estimado:</b> {calib_res.baseline_cm:.2f} cm (||T||). Calibração gerada com <b>{calib_res.num_pairs} pares</b>.<br/>
+                • <i>Nota Metodológica:</i> Valores residuais de RMS e erro epipolar são referências heurísticas relativas de congruência matemática do modelo.
+                  A <b>precisão dimensional real</b> de medição depende estritamente de validação experimental direta nas etapas de triangulação e reconstrução 3D.
             </div>
         </div>
         """)
@@ -507,14 +566,14 @@ def render_calibration_page() -> None:
         with st.expander("Inspeção de Resíduos por Captura e Potenciais Outliers", expanded=False):
             st.markdown(
                 "<div style='font-size:0.8rem; color:#94A3B8; margin-bottom:8px;'>"
-                "Identifique capturas com erro residual elevado para possível descarte e recalibração manual."
+                "Identifique capturas com resíduos elevados para refinamento do subconjunto ativo de calibração."
                 "</div>",
                 unsafe_allow_html=True,
             )
 
             epi_mean = calib_res.mean_epipolar_error
             epi_std = float(np.std(calib_res.per_view_epipolar_errors)) if calib_res.per_view_epipolar_errors else 0.0
-            threshold_outlier = epi_mean + 1.5 * epi_std if epi_std > 0 else 1.0
+            threshold_outlier = epi_mean + 1.5 * epi_std if epi_std > 0 else 1.2
 
             rows_data = []
             for idx, pid in enumerate(calib_res.pair_ids):
@@ -522,7 +581,7 @@ def render_calibration_page() -> None:
                 err_r = calib_res.right_camera.per_view_reprojection_errors[idx] if idx < len(calib_res.right_camera.per_view_reprojection_errors) else 0.0
                 err_epi = calib_res.per_view_epipolar_errors[idx] if idx < len(calib_res.per_view_epipolar_errors) else 0.0
 
-                is_outlier = (err_epi > threshold_outlier or err_l > 1.2 or err_r > 1.2)
+                is_outlier = (err_epi > threshold_outlier or err_l > 1.4 or err_r > 1.4)
                 tag_outlier = "⚠️ Outlier Potencial" if is_outlier else "✅ Normal"
 
                 rows_data.append({
@@ -563,7 +622,8 @@ def render_calibration_page() -> None:
             st.markdown("---")
             st.markdown(
                 "**Convenção de Coordenadas:** $P_{\\text{dir}} = R \\cdot P_{\\text{esq}} + T$, "
-                f"onde $\\|T\\| = {calib_res.baseline_meters:.4f}\\text{{ m}}$ ({calib_res.baseline_cm:.2f} cm)."
+                f"onde $\\|T\\| = {calib_res.baseline_meters:.4f}\\text{{ m}}$ ({calib_res.baseline_cm:.2f} cm). "
+                "$T$ representa a posição da origem da câmera esquerda expressa no referencial da câmera direita."
             )
 
         # Botão de exportação / recarregamento

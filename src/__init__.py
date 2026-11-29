@@ -2,6 +2,7 @@
 
 from src.calibration import (
     CALIBRATION_STORAGE_VERSION,
+    LEGACY_STORAGE_VERSION,
     CalibrationError,
     CalibrationPersistenceError,
     CameraCalibrationResult,
@@ -15,6 +16,7 @@ from src.calibration import (
     calibrate_stereo_system,
     check_pose_similarity,
     compute_epipolar_errors,
+    compute_monocular_residuals_with_pnp,
     delete_saved_calibration_pair,
     detect_corners,
     detect_stereo_corners,
@@ -82,6 +84,7 @@ __all__ = [
     "RecommendationResult",
     # Módulo de calibração
     "CALIBRATION_STORAGE_VERSION",
+    "LEGACY_STORAGE_VERSION",
     "CalibrationError",
     "CalibrationPersistenceError",
     "CameraCalibrationResult",
@@ -95,6 +98,7 @@ __all__ = [
     "calibrate_stereo_system",
     "check_pose_similarity",
     "compute_epipolar_errors",
+    "compute_monocular_residuals_with_pnp",
     "delete_saved_calibration_pair",
     "detect_corners",
     "detect_stereo_corners",
