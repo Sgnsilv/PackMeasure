@@ -32,7 +32,9 @@ if str(ROOT_DIR) not in sys.path:
 from src.calibration import StereoCalibrationResult
 from src.depth import DepthConfig, DepthFormulaMetadata, DepthResult, compute_depth_stats
 from src.measurement import (
+    BoundingBoxProjectionResult,
     MeasurementConfig,
+    MeasurementQualityStatus,
     MeasurementResult,
     OrientedBoundingBox3D,
     PackagingParams,
@@ -374,16 +376,29 @@ def _format_scenario_metrics(
     meas: MeasurementResult,
     synthetic: bool = True,
 ) -> Dict[str, Any]:
-    """Extrai métricas padronizadas (erros em mm e %, volumes, orientação, status)."""
+    """Extrai métricas padronizadas separando erros sintéticos e indicadores cegos."""
     gt_sorted = tuple(sorted((float(gt_dims_cm[0]), float(gt_dims_cm[1])), reverse=True)) + (float(gt_dims_cm[2]),)
     gt_vol_cm3 = gt_sorted[0] * gt_sorted[1] * gt_sorted[2]
     gt_vol_l = gt_vol_cm3 / 1000.0
 
+    readiness = meas.recommendation_readiness
     entry: Dict[str, Any] = {
         "scenario": name,
         "synthetic": bool(synthetic),
         "status": meas.status,
         "success": bool(meas.success),
+        "quality_status": meas.quality_status.value,
+        "automatic_recommendation_allowed": (
+            bool(readiness.automatic_recommendation_allowed) if readiness is not None else False
+        ),
+        "requires_operator_review": (
+            bool(readiness.requires_operator_review) if readiness is not None else True
+        ),
+        "review_codes": list(meas.quality.review_codes),
+        "review_reasons": list(meas.quality.review_reasons),
+        "informational_warnings": list(meas.quality.informational_warnings),
+        "boundary_truncation": dict(meas.quality.boundary_truncation),
+        "incomplete_coverage_indicators": list(meas.quality.incomplete_coverage_indicators),
         "known_dimensions_cm": [round(v, 3) for v in gt_sorted],
         "known_bounding_volume_cm3": round(gt_vol_cm3, 2),
         "known_bounding_volume_liters": round(gt_vol_l, 4),
@@ -424,6 +439,8 @@ def _format_scenario_metrics(
             "estimated_bounding_volume_liters": None,
             "orientation_deg": None,
             "coherence_ok": None,
+            "recommendation_id": None,
+            "recommendation_context": meas.recommendation_context,
         })
     return entry
 
@@ -648,26 +665,28 @@ def main() -> None:
         noise_std_m=0.0015, missing_hole=True, add_outliers=True,
         add_below_points=True, add_spurious_cluster=True, plane_dist_m=0.006,
     )
-    obb_before, qual_before, _ = estimate_oriented_bounding_box(
-        recon_s4.object_cloud_raw,
-        recon_s4.plane_result.plane,
-        config=MeasurementConfig(),
+    recon_s4_raw = ReconstructionResult(
         segmentation=recon_s4.segmentation,
-        raw_points_count=recon_s4.object_cloud_raw.size,
-    )
-    meas_s4_before = MeasurementResult(
-        success=obb_before is not None,
-        status="measured" if obb_before is not None else "failed",
+        plane_result=recon_s4.plane_result,
+        scene_cloud=recon_s4.scene_cloud,
+        object_cloud_raw=recon_s4.object_cloud_raw,
+        filter_result=recon_s4.filter_result,
+        object_cloud_filtered=recon_s4.object_cloud_raw,
+        quality=recon_s4.quality,
+        total_time_ms=0.0,
         eligibility=recon_s4.eligibility,
-        bounding_box=obb_before,
-        quality=qual_before,
-        warnings=list(qual_before.warnings),
-        is_synthetic=True,
+        background_compatibility=recon_s4.background_compatibility,
+        plane_compatibility=recon_s4.plane_compatibility,
+    )
+    meas_s4_before = measure_object_from_reconstruction(
+        recon_s4_raw, MeasurementConfig(), recommender, PackagingParams(), is_synthetic=True
     )
     s4_before_metrics = _format_scenario_metrics("S4_before_filtering", (16.0, 12.0, 8.0), meas_s4_before)
     s4_after_metrics = _format_scenario_metrics("S4_after_filtering", (16.0, 12.0, 8.0), meas_s4_after)
     s4_before_metrics["robust_comparison"] = (
-        qual_before.robust_comparison.to_dict() if qual_before.robust_comparison else None
+        meas_s4_before.quality.robust_comparison.to_dict()
+        if meas_s4_before.quality.robust_comparison
+        else None
     )
     s4_after_metrics["robust_comparison"] = (
         meas_s4_after.quality.robust_comparison.to_dict()
@@ -753,7 +772,7 @@ def main() -> None:
         fig_s5.write_html(str(out_dir / "synthetic_S5_irregular_cloud.html"), include_plotlyjs="cdn")
 
     # ------------------------------------------------------------------------
-    # S6 — Oclusão parcial (lateral, base inferior, topo)
+    # S6 — Oclusão parcial (lateral interna, base inferior, topo, truncamento borda)
     # ------------------------------------------------------------------------
     logger.info("Executando S6 — Oclusão parcial...")
     recon_base_s6, meas_full_s6, _, _ = _run_synthetic_box_pipeline(
@@ -769,31 +788,116 @@ def main() -> None:
     ) @ meas_full_s6.bounding_box.axis_length
     l_max_s6 = float(np.max(proj_l_s6))
 
-    def _run_occluded_subset(keep_mask: np.ndarray, label: str) -> Dict[str, Any]:
+    def _run_occluded_subset(
+        keep_mask: np.ndarray,
+        label: str,
+        detectability_note: str,
+    ) -> Dict[str, Any]:
         sub_cloud = pts_full_s6.subset_by_indices(keep_mask)
-        obb_o, qual_o, err_o = estimate_oriented_bounding_box(
-            sub_cloud, plane_std, config=MeasurementConfig(), raw_points_count=sub_cloud.size
-        )
-        meas_o = MeasurementResult(
-            success=obb_o is not None,
-            status="measured" if obb_o is not None else "degenerate_geometry",
+        recon_sub = ReconstructionResult(
+            segmentation=recon_base_s6.segmentation,
+            plane_result=recon_base_s6.plane_result,
+            scene_cloud=recon_base_s6.scene_cloud,
+            object_cloud_raw=sub_cloud,
+            filter_result=recon_base_s6.filter_result,
+            object_cloud_filtered=sub_cloud,
+            quality=recon_base_s6.quality,
+            total_time_ms=0.0,
             eligibility=recon_base_s6.eligibility,
-            bounding_box=obb_o,
-            quality=qual_o,
-            warnings=list(qual_o.warnings),
-            failure_reason=err_o,
-            is_synthetic=True,
+            background_compatibility=recon_base_s6.background_compatibility,
+            plane_compatibility=recon_base_s6.plane_compatibility,
         )
-        d = _format_scenario_metrics(label, (16.0, 12.0, 8.0), meas_o)
-        d["incomplete_coverage_indicators"] = list(qual_o.incomplete_coverage_indicators)
-        d["base_gap_mm"] = round(float((qual_o.base_gap_m or 0.0) * 1000.0), 2)
-        return d
+        meas_o = measure_object_from_reconstruction(
+            recon_sub, MeasurementConfig(), recommender, PackagingParams(), is_synthetic=True
+        )
+        raw_d = _format_scenario_metrics(label, (16.0, 12.0, 8.0), meas_o)
+        return {
+            "scenario": label,
+            "synthetic": True,
+            "known_synthetic_errors": {
+                "known_dimensions_cm": raw_d["known_dimensions_cm"],
+                "estimated_dimensions_cm": raw_d["estimated_dimensions_cm"],
+                "abs_error_mm": raw_d["abs_error_mm"],
+                "rel_error_pct": raw_d["rel_error_pct"],
+            },
+            "blind_detectable_indicators": {
+                "quality_status": raw_d["quality_status"],
+                "automatic_recommendation_allowed": raw_d["automatic_recommendation_allowed"],
+                "requires_operator_review": raw_d["requires_operator_review"],
+                "review_codes": raw_d["review_codes"],
+                "review_reasons": raw_d["review_reasons"],
+                "informational_warnings": raw_d["informational_warnings"],
+                "incomplete_coverage_indicators": raw_d["incomplete_coverage_indicators"],
+                "boundary_truncation": raw_d["boundary_truncation"],
+                "base_gap_mm": round(float((meas_o.quality.base_gap_m or 0.0) * 1000.0), 2),
+                "warnings": raw_d["warnings"],
+                "recommendation_id": raw_d["recommendation_id"],
+                "recommendation_context": raw_d["recommendation_context"],
+            },
+            "detectability_limitation_note": detectability_note,
+        }
+
+    # S6d: Objeto tocando a borda direita da imagem (truncamento espacial detectável sem ground truth)
+    s6d_box = [((0.18, -0.06, 0.0), (0.34, 0.06, 0.08))]
+    s6d_data = _raycast_axis_aligned_boxes_on_plane(
+        gt_plane=plane_std, local_boxes=s6d_box, yaw_deg=0.0, rng=rng, noise_std_m=0.0
+    )
+    rect_s6d = _build_synthetic_maps_and_rect(scene_bgr=s6d_data["scene_img"])
+    bg_s6d = _build_synthetic_maps_and_rect(scene_bgr=s6d_data["bg_img"])
+    depth_s6d = _build_synthetic_depth_result(s6d_data["points_3d_grid"], s6d_data["valid_depth"], rect_s6d.maps)
+    recon_s6d = run_reconstruction_pipeline(
+        rect_s6d, depth_s6d, config=_default_recon_config(plane_dist_m=0.002),
+        background_rect_result=bg_s6d, current_setup_id="s6d", background_setup_id="s6d",
+    )
+    meas_s6d = measure_object_from_reconstruction(
+        recon_s6d, MeasurementConfig(), recommender, PackagingParams(), is_synthetic=True
+    )
+    s6d_raw = _format_scenario_metrics("S6d_border_truncation", (16.0, 12.0, 8.0), meas_s6d)
 
     summary["scenarios"]["S6_partial_occlusion"] = {
         "synthetic": True,
-        "S6a_lateral_cut_35mm": _run_occluded_subset(proj_l_s6 <= (l_max_s6 - 0.035), "S6a_lateral_cut_35mm"),
-        "S6b_base_occluded_30mm": _run_occluded_subset(local_s6[:, 2] >= 0.030, "S6b_base_occluded_30mm"),
-        "S6c_top_occluded_above_55mm": _run_occluded_subset(local_s6[:, 2] <= 0.055, "S6c_top_occluded_above_55mm"),
+        "S6a_lateral_cut_35mm": _run_occluded_subset(
+            proj_l_s6 <= (l_max_s6 - 0.035),
+            "S6a_lateral_cut_35mm",
+            "Oclusao interna limpa sem borda esparca nem contato com limite da imagem: "
+            "nao detectavel sem ground truth (parece uma caixa menor integra de 12.5x12.0x8.0 cm).",
+        ),
+        "S6b_base_occluded_30mm": _run_occluded_subset(
+            local_s6[:, 2] >= 0.030,
+            "S6b_base_occluded_30mm",
+            "Detecta lacuna_na_base_junto_ao_plano (30 mm) como aviso informativo; nao bloqueia nem exige revisao "
+            "porque o plano valido ancora h=0 e preserva a altura de 8.0 cm.",
+        ),
+        "S6c_top_occluded_above_55mm": _run_occluded_subset(
+            local_s6[:, 2] <= 0.055,
+            "S6c_top_occluded_above_55mm",
+            "Oclusao limpa de topo sem ground truth: o algoritmo observa parede vertical bem amostrada ate 5.5 cm "
+            "sem sinal de anomalia cega; documenta-se como limitacao inerente a visao monocular/estereo sem referencia.",
+        ),
+        "S6d_border_truncation": {
+            "scenario": "S6d_border_truncation",
+            "synthetic": True,
+            "known_synthetic_errors": {
+                "known_dimensions_cm": s6d_raw["known_dimensions_cm"],
+                "estimated_dimensions_cm": s6d_raw["estimated_dimensions_cm"],
+                "abs_error_mm": s6d_raw["abs_error_mm"],
+                "rel_error_pct": s6d_raw["rel_error_pct"],
+            },
+            "blind_detectable_indicators": {
+                "quality_status": s6d_raw["quality_status"],
+                "automatic_recommendation_allowed": s6d_raw["automatic_recommendation_allowed"],
+                "requires_operator_review": s6d_raw["requires_operator_review"],
+                "review_codes": s6d_raw["review_codes"],
+                "review_reasons": s6d_raw["review_reasons"],
+                "informational_warnings": s6d_raw["informational_warnings"],
+                "incomplete_coverage_indicators": s6d_raw["incomplete_coverage_indicators"],
+                "boundary_truncation": s6d_raw["boundary_truncation"],
+                "warnings": s6d_raw["warnings"],
+                "recommendation_id": s6d_raw["recommendation_id"],
+                "recommendation_context": s6d_raw["recommendation_context"],
+            },
+            "detectability_limitation_note": "Detectado automaticamente via contato da mascara visual com a borda da imagem.",
+        },
     }
 
     # ------------------------------------------------------------------------
@@ -906,9 +1010,9 @@ def main() -> None:
     def _make_synthetic_box_cloud(dims_m: Tuple[float, float, float]) -> PointCloud:
         lx, ly, lz = dims_m
         grid_x, grid_y, grid_z = np.meshgrid(
-            np.linspace(-0.5 * lx, 0.5 * lx, 6),
-            np.linspace(-0.5 * ly, 0.5 * ly, 6),
-            np.linspace(0.0, lz, 4),
+            np.linspace(-0.5 * lx, 0.5 * lx, 20),
+            np.linspace(-0.5 * ly, 0.5 * ly, 16),
+            np.linspace(0.0, lz, 8),
         )
         pts_loc = np.column_stack([grid_x.ravel(), grid_y.ravel(), grid_z.ravel()])
         pts_w = frame_s6.local_to_world(pts_loc).astype(np.float32)
@@ -947,6 +1051,7 @@ def main() -> None:
             "case": label,
             "input_m": list(dims_m),
             "estimated_cm": [round(v, 3) for v in m_res.bounding_box.dimensions_cm] if m_res.bounding_box else None,
+            "quality_status": m_res.quality_status.value,
             "has_compatible": rec.has_compatible if rec else None,
             "recommended_id": rec.recommended.package.id if (rec and rec.recommended) else None,
             "recommended_price_brl": rec.recommended.package.price if (rec and rec.recommended) else None,
@@ -995,6 +1100,7 @@ def main() -> None:
         K_left=calib_b.left_camera.camera_matrix,
         D_left=calib_b.left_camera.dist_coeffs,
         image_size=maps_b.image_size,
+        edge_samples=24,
     )
     # Round-trip numérico: original -> undistortPoints(R1, P1) deve coincidir com retificada
     undist_rt = cv2.undistortPoints(
@@ -1015,6 +1121,84 @@ def main() -> None:
         calib_b.left_camera.dist_coeffs.astype(np.float64),
     )
     err_without_r1_px = float(np.max(np.linalg.norm(proj_no_r1.reshape(-1, 2) - proj_orig_s9.vertices_2d, axis=1)))
+
+    def _measure_polyline_chord_deviation_px(proj_res: BoundingBoxProjectionResult) -> Tuple[float, float]:
+        max_dev = 0.0
+        devs: List[float] = []
+        for ed in proj_res.edges:
+            if not ed.valid or ed.sampled_points_2d is None or len(ed.sampled_points_2d) < 3:
+                continue
+            pts = ed.sampled_points_2d
+            if not np.all(np.isfinite(pts)):
+                continue
+            p0, p1 = pts[0], pts[-1]
+            chord = p1 - p0
+            clen = float(np.linalg.norm(chord))
+            if clen <= 1e-9:
+                continue
+            for p in pts[1:-1]:
+                d_perp = abs(float(chord[0] * (p[1] - p0[1]) - chord[1] * (p[0] - p0[0]))) / clen
+                devs.append(d_perp)
+                if d_perp > max_dev:
+                    max_dev = d_perp
+        mean_dev = float(np.mean(devs)) if devs else 0.0
+        return float(max_dev), mean_dev
+
+    # Comparação reta (2 amostras) vs polilinha (24 amostras) na periferia com calibração Exp B
+    plane_periph = SupportPlane(
+        normal=n_std,
+        d=-float(np.dot(n_std, np.array([0.24, -0.04, 0.58]))),
+        centroid=np.array([0.24, -0.04, 0.58]),
+    )
+    frame_periph = build_plane_coordinate_frame(plane_periph)
+    gx_p, gy_p, gz_p = np.meshgrid(
+        np.linspace(-0.10, 0.10, 8), np.linspace(-0.08, 0.08, 8), np.linspace(0.0, 0.08, 5)
+    )
+    pts_periph = frame_periph.local_to_world(np.column_stack([gx_p.ravel(), gy_p.ravel(), gz_p.ravel()])).astype(np.float32)
+    cloud_periph = PointCloud(
+        points_xyz=pts_periph,
+        colors_rgb=np.full((len(pts_periph), 3), 200, dtype=np.uint8),
+        pixels_uv=np.zeros((len(pts_periph), 2), dtype=np.int32),
+        image_shape=(maps_b.image_size[1], maps_b.image_size[0]),
+    )
+    obb_periph, _, _ = estimate_oriented_bounding_box(cloud_periph, plane_periph)
+    assert obb_periph is not None
+    proj_expb_poly = project_bounding_box_to_original_left(
+        obb_periph, maps_b.R1, calib_b.left_camera.camera_matrix, calib_b.left_camera.dist_coeffs,
+        maps_b.image_size, edge_samples=24,
+    )
+    expb_max_dev_px, expb_mean_dev_px = _measure_polyline_chord_deviation_px(proj_expb_poly)
+
+    # Teste com distorção radial acentuada [SINTÉTICO] vs sem distorção (D = 0)
+    strong_dist = np.array([[-0.35, 0.12, 0.0, 0.0, 0.0]], dtype=np.float64)
+    zero_dist = np.zeros((1, 5), dtype=np.float64)
+    proj_strong_straight = project_bounding_box_to_original_left(
+        obb_periph, maps_b.R1, calib_b.left_camera.camera_matrix, strong_dist,
+        maps_b.image_size, edge_samples=2,
+    )
+    proj_strong_poly = project_bounding_box_to_original_left(
+        obb_periph, maps_b.R1, calib_b.left_camera.camera_matrix, strong_dist,
+        maps_b.image_size, edge_samples=24,
+    )
+    strong_max_dev_px, strong_mean_dev_px = _measure_polyline_chord_deviation_px(proj_strong_poly)
+
+    proj_nodist_poly = project_bounding_box_to_original_left(
+        obb_periph, maps_b.R1, calib_b.left_camera.camera_matrix, zero_dist,
+        maps_b.image_size, edge_samples=24,
+    )
+    nodist_max_dev_px, nodist_mean_dev_px = _measure_polyline_chord_deviation_px(proj_nodist_poly)
+
+    # Imagem comparativa S9: reta (D!=0) vs polilinha (D!=0) vs sem distorção
+    canvas_s9_base = np.full((maps_b.image_size[1], maps_b.image_size[0], 3), (15, 23, 42), dtype=np.uint8)
+    vis_straight = render_bounding_box_projection(
+        canvas_s9_base, obb_periph, proj_strong_straight,
+        show_labels=False, tag_text="[SINTETICO] Arestas retas (samples=2, k1=-0.35)",
+    )
+    vis_poly = render_bounding_box_projection(
+        canvas_s9_base, obb_periph, proj_strong_poly,
+        show_labels=False, tag_text="[SINTETICO] Polilinhas (samples=24, k1=-0.35)",
+    )
+    cv2.imwrite(str(out_dir / "synthetic_S9_straight_vs_polyline.png"), np.hstack([vis_straight, vis_poly]))
 
     # Teste de pontos inválidos (Z < 0, Z ~ 0, NaN, fora do quadro) e imutabilidade da imagem
     obb_invalid = OrientedBoundingBox3D(
@@ -1044,11 +1228,13 @@ def main() -> None:
     )
     proj_inv_rect = project_bounding_box_to_rectified_left(obb_invalid, maps_b.P1, maps_b.image_size)
     proj_inv_orig = project_bounding_box_to_original_left(
-        obb_invalid, maps_b.R1, calib_b.left_camera.camera_matrix, calib_b.left_camera.dist_coeffs, maps_b.image_size
+        obb_invalid, maps_b.R1, calib_b.left_camera.camera_matrix, calib_b.left_camera.dist_coeffs,
+        maps_b.image_size, edge_samples=24,
     )
     blank_img = np.zeros((maps_b.image_size[1], maps_b.image_size[0], 3), dtype=np.uint8)
     blank_before = blank_img.copy()
     _ = render_bounding_box_projection(blank_img, obb_invalid, proj_inv_rect)
+    _ = render_bounding_box_projection(blank_img, obb_invalid, proj_inv_orig)
     input_immutable = bool(np.array_equal(blank_img, blank_before))
 
     # Diagnóstico geométrico auxiliar sobre par real consistente do tabuleiro (Experimento B)
@@ -1084,7 +1270,7 @@ def main() -> None:
                     pr_rect = project_bounding_box_to_rectified_left(obb_r, rect_real.maps.P1, rect_real.maps.image_size)
                     pr_orig = project_bounding_box_to_original_left(
                         obb_r, rect_real.maps.R1, calib_b.left_camera.camera_matrix,
-                        calib_b.left_camera.dist_coeffs, rect_real.maps.image_size,
+                        calib_b.left_camera.dist_coeffs, rect_real.maps.image_size, edge_samples=24,
                     )
                     cv2.imwrite(
                         str(out_dir / f"real_diag_S9_{REAL_CONSISTENT_PAIR}_rect.png"),
@@ -1096,7 +1282,7 @@ def main() -> None:
                     orig_before = img_l_real.copy()
                     orig_annot = render_bounding_box_projection(
                         img_l_real, obb_r, pr_orig,
-                        tag_text="[DIAG GEOM REAL] OBB virtual original",
+                        tag_text="[DIAG GEOM REAL] OBB virtual original (polilinhas)",
                     )
                     input_immutable = input_immutable and bool(np.array_equal(img_l_real, orig_before))
                     cv2.imwrite(str(out_dir / f"real_diag_S9_{REAL_CONSISTENT_PAIR}_orig.png"), orig_annot)
@@ -1106,6 +1292,7 @@ def main() -> None:
                         "note": "Diagnostico geometrico de projecao (OBB virtual sobre plano do tabuleiro Exp B). Nao e medicao fisica.",
                         "rect_drawn_edges": pr_rect.drawn_edge_count,
                         "orig_drawn_edges": pr_orig.drawn_edge_count,
+                        "orig_edge_samples": pr_orig.edge_samples,
                     }
 
     summary["scenarios"]["S9_geometric_projection"] = {
@@ -1113,6 +1300,20 @@ def main() -> None:
         "calibration_used": str(DEFAULT_CALIB_B),
         "roundtrip_rect_vs_orig_max_error_px": round(rt_err_px, 6),
         "error_if_R1T_omitted_px": round(err_without_r1_px, 2),
+        "straight_vs_polyline_comparison": {
+            "exp_b_peripheral_box_24_samples": {
+                "max_chord_deviation_px": round(expb_max_dev_px, 4),
+                "mean_chord_deviation_px": round(expb_mean_dev_px, 4),
+            },
+            "synthetic_strong_distortion_k1_neg035_24_samples": {
+                "max_chord_deviation_px": round(strong_max_dev_px, 4),
+                "mean_chord_deviation_px": round(strong_mean_dev_px, 4),
+            },
+            "zero_distortion_D0_24_samples": {
+                "max_chord_deviation_px": round(nodist_max_dev_px, 10),
+                "mean_chord_deviation_px": round(nodist_mean_dev_px, 10),
+            },
+        },
         "invalid_vertices_test_rect": {
             "valid_vertices": proj_inv_rect.valid_vertex_count,
             "in_frame_vertices": proj_inv_rect.in_frame_vertex_count,
@@ -1126,6 +1327,7 @@ def main() -> None:
             "drawn_edges": proj_inv_orig.drawn_edge_count,
             "clipped_edges": proj_inv_orig.clipped_edge_count,
             "invalid_edges": proj_inv_orig.invalid_edge_count,
+            "edge_samples": proj_inv_orig.edge_samples,
         },
         "input_image_immutable": input_immutable,
         "real_pair_projection_diagnostic": real_diag_info,

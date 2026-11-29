@@ -32,6 +32,7 @@ from src.disparity import (
 from src.measurement import (
     BoundingBoxProjectionResult,
     MeasurementConfig,
+    MeasurementQualityStatus,
     MeasurementResult,
     PackagingParams,
     create_plane_projection_plotly_figure,
@@ -1003,13 +1004,29 @@ def _render_issue5_obb_tab(
         f"<tbody>{''.join(v_rows)}</tbody></table></div>"
     )
     if proj_res is not None:
+        proj_kind = (
+            f"polilinhas ({proj_res.edge_samples} amostras/aresta)"
+            if proj_res.uses_curved_polylines
+            else "segmentos retos (P1)"
+        )
         st.caption(
-            f"Projeção ({proj_res.target_space}): {proj_res.valid_vertex_count}/8 vértices válidos | "
+            f"Projeção ({proj_res.target_space}, {proj_kind}): {proj_res.valid_vertex_count}/8 vértices válidos | "
             f"{proj_res.in_frame_vertex_count}/8 no quadro | {proj_res.drawn_edge_count}/12 arestas desenhadas "
             f"({proj_res.clipped_edge_count} recortadas, {proj_res.invalid_edge_count} inválidas)."
         )
 
-    st.markdown("##### Indicadores de Qualidade Dimensional")
+    st.markdown("##### Indicadores de Qualidade Dimensional e Prontidão para Recomendação")
+    readiness = meas_res.recommendation_readiness
+    if readiness is not None:
+        st.caption(
+            f"Status estruturado: `{readiness.status.value}` | "
+            f"Recomendação automática permitida: `{'Sim' if readiness.automatic_recommendation_allowed else 'Não'}` | "
+            f"Ação sugerida (Issue #7): `{readiness.suggested_operator_action}`"
+        )
+        if readiness.review_reasons:
+            st.warning("Indícios para revisão: " + " ; ".join(readiness.review_reasons))
+        st.caption(readiness.limitations_note)
+
     iq1, iq2, iq3 = st.columns(3)
     with iq1:
         st.caption(
@@ -1021,8 +1038,14 @@ def _render_issue5_obb_tab(
             f"Pontos abaixo do plano: {qual.below_plane_count} ({format_ptbr_num(qual.below_plane_pct, 1)}%)"
         )
     with iq3:
+        trunc = qual.boundary_truncation or {}
+        trunc_txt = (
+            ", ".join(trunc.get("edges_touched", []))
+            if (trunc.get("touches_image_border") or trunc.get("touches_roi_border"))
+            else "sem contato com borda/ROI"
+        )
         st.caption(
-            f"Cobertura Z na máscara: {_fmt_pt_opt(qual.object_depth_coverage_pct, 1, '%')}"
+            f"Cobertura Z: {_fmt_pt_opt(qual.object_depth_coverage_pct, 1, '%')} | Borda/ROI: {trunc_txt}"
         )
 
     if qual.near_extremity_ratios:
@@ -1238,7 +1261,16 @@ def _render_cv_pipeline_expander(captured_pair: Optional[StereoPair], pair_label
                 index=0,
                 key="meas_proj_space",
             )
-        use_original_proj = proj_space_label.startswith("Imagem esquerda original")
+            use_original_proj = proj_space_label.startswith("Imagem esquerda original")
+            orig_edge_samples = st.slider(
+                "Amostras/aresta (polilinha original):",
+                min_value=16,
+                max_value=32,
+                value=24,
+                step=4,
+                disabled=not use_original_proj,
+                key="meas_orig_edge_samples",
+            )
         out["display_space_label"] = "Original" if use_original_proj else "Retificada"
         with c_o5_2:
             st.markdown("<div style='height: 27px;'></div>", unsafe_allow_html=True)
@@ -1424,6 +1456,7 @@ def _render_cv_pipeline_expander(captured_pair: Optional[StereoPair], pair_label
                         K_left=calib.left_camera.camera_matrix,
                         D_left=calib.left_camera.dist_coeffs,
                         image_size=maps.image_size,
+                        edge_samples=int(orig_edge_samples),
                     )
                     base_left = captured_pair.left
                 else:
@@ -1862,26 +1895,50 @@ def render_measure_page() -> None:
                     st.plotly_chart(fig_diag, width="stretch", key="top_cloud_3d_blocked")
             else:
                 obb = meas_res.bounding_box
-                render_html(f"""
-                <div class="pm-card-subtle" style="border-left: 4px solid #F59E0B; margin-bottom: 1rem;">
-                    <div style="font-weight: 700; color: #F1F5F9; font-size: 0.9rem;">
-                        Medição 3D concluída — Diagnóstico offline / NÃO validada fisicamente (Issue #8)
+                readiness = meas_res.recommendation_readiness
+                requires_review = (
+                    meas_res.quality_status == MeasurementQualityStatus.ESTIMATED_REQUIRES_REVIEW
+                )
+                if requires_review and readiness is not None:
+                    rev_li = "".join(f"<li>{html.escape(r)}</li>" for r in readiness.review_reasons)
+                    render_html(f"""
+                    <div class="pm-card" style="border-left: 4px solid #F59E0B; margin-bottom: 1rem;">
+                        <div style="font-weight: 700; color: #FBBF24; font-size: 0.95rem;">
+                            Medição estimada — REQUER REVISÃO (recomendação automática suprimida)
+                        </div>
+                        <div style="color: #CBD5E1; font-size: 0.8rem; margin-top: 0.25rem; line-height: 1.4;">
+                            As dimensões e visualizações diagnósticas permanecem disponíveis, mas a embalagem não é
+                            exibida como recomendação automática confiável devido aos indícios abaixo.
+                            O fluxo de nova captura ou confirmação explícita do operador será tratado na Issue #7.
+                        </div>
+                        <ul style="margin: 0.45rem 0 0 1.2rem; color: #FDE68A; font-size: 0.8rem;">{rev_li}</ul>
+                        <div style="color: #94A3B8; font-size: 0.76rem; margin-top: 0.45rem;">
+                            {html.escape(readiness.limitations_note)}
+                        </div>
                     </div>
-                    <div style="color: #CBD5E1; font-size: 0.8rem; margin-top: 0.25rem; line-height: 1.4;">
-                        {html.escape(meas_res.disclaimer)}
-                        Compatibilidade física declarada: <code>{html.escape(meas_res.physical_compatibility_status)}</code>.
+                    """)
+                else:
+                    render_html(f"""
+                    <div class="pm-card-subtle" style="border-left: 4px solid #14B8A6; margin-bottom: 1rem;">
+                        <div style="font-weight: 700; color: #F1F5F9; font-size: 0.9rem;">
+                            Medição estimada sem alertas críticos — Diagnóstico offline / NÃO validada fisicamente (Issue #8)
+                        </div>
+                        <div style="color: #CBD5E1; font-size: 0.8rem; margin-top: 0.25rem; line-height: 1.4;">
+                            {html.escape(meas_res.disclaimer)}
+                            Compatibilidade física declarada: <code>{html.escape(meas_res.physical_compatibility_status)}</code>.
+                        </div>
                     </div>
-                </div>
-                """)
+                    """)
 
                 st.markdown("### Indicadores Dimensionais")
+                sub_dim_suffix = " (requer revisão)" if requires_review else ""
                 c1, c2, c3, c4 = st.columns(4)
                 with c1:
-                    render_html(render_metric_card("Comprimento", format_dim(obb.length_cm), "maior dimensão na base (plano)"))
+                    render_html(render_metric_card("Comprimento", format_dim(obb.length_cm), f"maior dimensão na base{sub_dim_suffix}"))
                 with c2:
-                    render_html(render_metric_card("Largura", format_dim(obb.width_cm), "menor dimensão na base (plano)"))
+                    render_html(render_metric_card("Largura", format_dim(obb.width_cm), f"menor dimensão na base{sub_dim_suffix}"))
                 with c3:
-                    render_html(render_metric_card("Altura", format_dim(obb.height_cm), "perpendicular ao plano (h=0)"))
+                    render_html(render_metric_card("Altura", format_dim(obb.height_cm), f"perpendicular ao plano (h=0){sub_dim_suffix}"))
                 with c4:
                     render_html(
                         render_metric_card(
@@ -1894,7 +1951,12 @@ def render_measure_page() -> None:
                 for warn in meas_res.warnings:
                     st.warning(warn)
 
-                if meas_res.recommendation is not None:
+                if requires_review:
+                    st.info(
+                        "Recomendação de embalagem não exibida automaticamente porque a medição foi classificada como "
+                        "`estimated_requires_review`. Realize uma nova captura ou inspeção na aba técnica."
+                    )
+                elif meas_res.recommendation is not None:
                     rec = meas_res.recommendation
                     render_html("<div style='margin-top: 16px;'></div>")
                     st.markdown("### Recomendação de Embalagem")

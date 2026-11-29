@@ -53,6 +53,7 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
@@ -356,9 +357,19 @@ class MeasurementConfig:
     robust_discrepancy_rel_pct: float = 8.0
     robust_discrepancy_severe_rel_pct: float = 15.0
     below_plane_warning_m: float = 0.005
+    below_plane_review_pct: float = 1.0
+    below_plane_review_min_count: int = 10
     base_occlusion_gap_m: float = 0.020
     base_occlusion_ratio: float = 0.20
     extreme_aspect_ratio: float = 20.0
+    low_coverage_review_pct: float = 40.0
+    min_octants_for_reliable_distribution: int = 3
+    min_density_per_cm2: float = 0.5
+    min_extremity_points: int = 10
+    min_extremity_ratio: float = 0.005
+    min_top_extremity_ratio: float = 0.01
+    min_top_extremity_points: int = 30
+    boundary_truncation_margin_px: int = 2
 
     def validate(self) -> None:
         """Valida finitude e faixas físicas dos parâmetros."""
@@ -382,6 +393,57 @@ class MeasurementConfig:
             raise MeasurementConfigError("robust_discrepancy_rel_pct deve ser >= 0.")
         if not np.isfinite(self.below_plane_warning_m) or float(self.below_plane_warning_m) < 0.0:
             raise MeasurementConfigError("below_plane_warning_m deve ser >= 0.")
+        if not np.isfinite(self.low_coverage_review_pct) or not (0.0 <= float(self.low_coverage_review_pct) <= 100.0):
+            raise MeasurementConfigError("low_coverage_review_pct deve estar em [0, 100].")
+        if int(self.min_octants_for_reliable_distribution) < 1 or int(self.min_octants_for_reliable_distribution) > 8:
+            raise MeasurementConfigError("min_octants_for_reliable_distribution deve estar em [1, 8].")
+        if not np.isfinite(self.min_density_per_cm2) or float(self.min_density_per_cm2) < 0.0:
+            raise MeasurementConfigError("min_density_per_cm2 deve ser >= 0.")
+        if int(self.boundary_truncation_margin_px) < 0:
+            raise MeasurementConfigError("boundary_truncation_margin_px deve ser >= 0.")
+
+
+class MeasurementQualityStatus(str, Enum):
+    """Status estruturado da qualidade dimensional para condicionar a recomendação."""
+
+    BLOCKED = "blocked"
+    ESTIMATED_REQUIRES_REVIEW = "estimated_requires_review"
+    ESTIMATED_NO_CRITICAL_ALERTS = "estimated_no_critical_alerts"
+
+
+@dataclass
+class RecommendationReadiness:
+    """Prontidão estruturada para recomendação automática de embalagem e revisão na Issue #7."""
+
+    status: MeasurementQualityStatus
+    automatic_recommendation_allowed: bool
+    requires_operator_review: bool
+    suggested_operator_action: str  # "recapture_required" | "review_or_recapture" | "proceed_unvalidated_provisional"
+    review_codes: List[str] = field(default_factory=list)
+    review_reasons: List[str] = field(default_factory=list)
+    informational_warnings: List[str] = field(default_factory=list)
+    blocking_codes: List[str] = field(default_factory=list)
+    blocking_reasons: List[str] = field(default_factory=list)
+    limitations_note: str = (
+        "Os indicadores de qualidade sinalizam limitações observáveis nos dados (discrepância por percentis, "
+        "baixa cobertura, distribuição esparsa, extremidades frágeis, pontos abaixo do plano ou truncamento "
+        "na borda), mas NÃO detectam todas as oclusões possíveis nem comprovam que as dimensões físicas reais "
+        "foram integralmente observadas."
+    )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "status": self.status.value,
+            "automatic_recommendation_allowed": bool(self.automatic_recommendation_allowed),
+            "requires_operator_review": bool(self.requires_operator_review),
+            "suggested_operator_action": self.suggested_operator_action,
+            "review_codes": list(self.review_codes),
+            "review_reasons": list(self.review_reasons),
+            "informational_warnings": list(self.informational_warnings),
+            "blocking_codes": list(self.blocking_codes),
+            "blocking_reasons": list(self.blocking_reasons),
+            "limitations_note": self.limitations_note,
+        }
 
 
 @dataclass
@@ -526,9 +588,20 @@ class DimensionalQuality:
     below_plane_count: int
     below_plane_pct: float
     min_signed_height_m: Optional[float]
+    near_extremity_counts: Dict[str, int] = field(default_factory=dict)
+    boundary_truncation: Dict[str, Any] = field(
+        default_factory=lambda: {
+            "touches_image_border": False,
+            "touches_roi_border": False,
+            "edges_touched": [],
+        }
+    )
     degenerate_flags: List[str] = field(default_factory=list)
     robust_comparison: Optional[RobustDimensionComparison] = None
     incomplete_coverage_indicators: List[str] = field(default_factory=list)
+    review_codes: List[str] = field(default_factory=list)
+    review_reasons: List[str] = field(default_factory=list)
+    informational_warnings: List[str] = field(default_factory=list)
     failure_codes: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
     note_unobserved_faces: str = (
@@ -570,6 +643,8 @@ class DimensionalQuality:
             "near_extremity_ratios": {
                 k: round(float(v), 4) for k, v in self.near_extremity_ratios.items()
             },
+            "near_extremity_counts": {k: int(v) for k, v in self.near_extremity_counts.items()},
+            "boundary_truncation": dict(self.boundary_truncation),
             "below_plane_count": int(self.below_plane_count),
             "below_plane_pct": round(float(self.below_plane_pct), 2),
             "min_signed_height_m": (
@@ -580,6 +655,9 @@ class DimensionalQuality:
                 self.robust_comparison.to_dict() if self.robust_comparison is not None else None
             ),
             "incomplete_coverage_indicators": list(self.incomplete_coverage_indicators),
+            "review_codes": list(self.review_codes),
+            "review_reasons": list(self.review_reasons),
+            "informational_warnings": list(self.informational_warnings),
             "failure_codes": list(self.failure_codes),
             "warnings": list(self.warnings),
             "note_unobserved_faces": self.note_unobserved_faces,
@@ -595,6 +673,8 @@ class MeasurementResult:
     eligibility: Optional[MeasurementEligibility]
     bounding_box: Optional[OrientedBoundingBox3D]
     quality: DimensionalQuality
+    quality_status: MeasurementQualityStatus = MeasurementQualityStatus.BLOCKED
+    recommendation_readiness: Optional[RecommendationReadiness] = None
     recommendation: Optional[RecommendationResult] = None
     recommendation_context: str = "blocked"
     is_synthetic: bool = False
@@ -611,6 +691,12 @@ class MeasurementResult:
         return {
             "success": bool(self.success),
             "status": self.status,
+            "quality_status": self.quality_status.value,
+            "recommendation_readiness": (
+                self.recommendation_readiness.to_dict()
+                if self.recommendation_readiness is not None
+                else None
+            ),
             "bounding_box": self.bounding_box.to_dict() if self.bounding_box is not None else None,
             "quality": self.quality.to_dict(),
             "recommendation": (
@@ -631,7 +717,7 @@ class MeasurementResult:
 
 @dataclass
 class ProjectedEdge:
-    """Segmento 2D projetado correspondente a uma aresta da Bounding Box 3D."""
+    """Segmento ou polilinha 2D projetada correspondente a uma aresta da OBB 3D."""
 
     edge_indices: Tuple[int, int]
     role: str
@@ -640,6 +726,9 @@ class ProjectedEdge:
     clipped: bool
     p0_px: Optional[Tuple[float, float]] = None
     p1_px: Optional[Tuple[float, float]] = None
+    polyline_segments: List[List[Tuple[float, float]]] = field(default_factory=list)
+    sampled_points_2d: Optional[np.ndarray] = None
+    sample_count: int = 2
 
 
 @dataclass
@@ -658,6 +747,8 @@ class BoundingBoxProjectionResult:
     drawn_edge_count: int
     clipped_edge_count: int
     invalid_edge_count: int
+    edge_samples: int = 2
+    uses_curved_polylines: bool = False
     warnings: List[str] = field(default_factory=list)
 
 
@@ -710,8 +801,8 @@ def _compute_min_area_rectangle_2d(
     if len(hull_pts) < 3:
         raise DegenerateGeometryError("Fecho convexo 2D possui menos de 3 vértices.")
 
-    best_area = np.inf
-    best_tie_key = (np.inf, np.inf)
+    best_area: Optional[float] = None
+    best_tie_key: Optional[Tuple[float, float]] = None
     best_tuple: Optional[
         Tuple[np.ndarray, np.ndarray, float, float, float, float, float, float]
     ] = None
@@ -736,6 +827,8 @@ def _compute_min_area_rectangle_2d(
         span1 = max1 - min1
         span2 = max2 - min2
         area = span1 * span2
+        if not np.isfinite(area):
+            continue
 
         if span1 >= span2:
             length, width = span1, span2
@@ -754,11 +847,18 @@ def _compute_min_area_rectangle_2d(
         ang_mod90 = ang_rad % (0.5 * np.pi)
         tie_key = (ang_mod90, ang_rad)
 
+        cand = (ax_l, ax_w, l_min, l_max, w_min, w_max, length, width)
+        if best_tuple is None or best_area is None or best_tie_key is None:
+            best_area = area
+            best_tie_key = tie_key
+            best_tuple = cand
+            continue
+
         area_tol = 1e-9 * max(area, best_area, 1e-12)
         if area + area_tol < best_area or (abs(area - best_area) <= area_tol and tie_key < best_tie_key):
             best_area = area
             best_tie_key = tie_key
-            best_tuple = (ax_l, ax_w, l_min, l_max, w_min, w_max, length, width)
+            best_tuple = cand
 
     if best_tuple is None:
         raise DegenerateGeometryError(
@@ -884,6 +984,57 @@ def _compute_robust_comparison(
     )
 
 
+def _detect_boundary_truncation(
+    segmentation: Optional[SegmentationResult],
+    margin_px: int,
+) -> Dict[str, Any]:
+    """Detecta se a máscara visual toca as bordas da imagem ou da ROI configurada."""
+    result: Dict[str, Any] = {
+        "touches_image_border": False,
+        "touches_roi_border": False,
+        "edges_touched": [],
+    }
+    if segmentation is None or segmentation.visual_mask is None:
+        return result
+    mask = np.asarray(segmentation.visual_mask, dtype=bool)
+    if mask.ndim != 2 or not np.any(mask):
+        return result
+
+    h, w = mask.shape
+    m = max(0, int(margin_px))
+    ys, xs = np.nonzero(mask)
+    x_min, x_max = int(np.min(xs)), int(np.max(xs))
+    y_min, y_max = int(np.min(ys)), int(np.max(ys))
+
+    img_edges: List[str] = []
+    if x_min <= m:
+        img_edges.append("imagem_esquerda")
+    if x_max >= (w - 1 - m):
+        img_edges.append("imagem_direita")
+    if y_min <= m:
+        img_edges.append("imagem_superior")
+    if y_max >= (h - 1 - m):
+        img_edges.append("imagem_inferior")
+
+    roi_edges: List[str] = []
+    if segmentation.roi_xywh is not None:
+        rx, ry, rw, rh = [int(v) for v in segmentation.roi_xywh]
+        if rw > 0 and rh > 0:
+            if x_min <= rx + m:
+                roi_edges.append("roi_esquerda")
+            if x_max >= (rx + rw - 1 - m):
+                roi_edges.append("roi_direita")
+            if y_min <= ry + m:
+                roi_edges.append("roi_superior")
+            if y_max >= (ry + rh - 1 - m):
+                roi_edges.append("roi_inferior")
+
+    result["touches_image_border"] = len(img_edges) > 0
+    result["touches_roi_border"] = len(roi_edges) > 0
+    result["edges_touched"] = img_edges + roi_edges
+    return result
+
+
 def _evaluate_dimensional_quality(
     pts_finite: np.ndarray,
     raw_points_count: int,
@@ -934,60 +1085,116 @@ def _evaluate_dimensional_quality(
     tol_l = max(0.005, 0.10 * obb.length_m)
     tol_w = max(0.005, 0.10 * obb.width_m)
     tol_h = max(0.005, 0.10 * obb.height_m)
-    near_ratios = {
-        "length_neg_end": float(np.mean(proj_l <= (-0.5 * obb.length_m + tol_l))),
-        "length_pos_end": float(np.mean(proj_l >= (0.5 * obb.length_m - tol_l))),
-        "width_neg_end": float(np.mean(proj_w <= (-0.5 * obb.width_m + tol_w))),
-        "width_pos_end": float(np.mean(proj_w >= (0.5 * obb.width_m - tol_w))),
-        "base_plane_h0": float(np.mean(np.abs(heights_h) <= tol_h)),
-        "top_h_max": float(np.mean(heights_h >= (obb.height_m - tol_h))),
+    ext_masks = {
+        "length_neg_end": proj_l <= (-0.5 * obb.length_m + tol_l),
+        "length_pos_end": proj_l >= (0.5 * obb.length_m - tol_l),
+        "width_neg_end": proj_w <= (-0.5 * obb.width_m + tol_w),
+        "width_pos_end": proj_w >= (0.5 * obb.width_m - tol_w),
+        "base_plane_h0": np.abs(heights_h) <= tol_h,
+        "top_h_max": heights_h >= (obb.height_m - tol_h),
     }
+    near_counts = {k: int(np.count_nonzero(m)) for k, m in ext_masks.items()}
+    near_ratios = {k: float(c) / float(max(1, n_pts)) for k, c in near_counts.items()}
 
     below_mask = heights_h < -float(cfg.below_plane_warning_m)
     below_cnt = int(np.count_nonzero(below_mask))
     below_pct = 100.0 * float(below_cnt) / float(max(1, n_pts))
+    severe_below_mask = heights_h < (-2.0 * float(cfg.below_plane_warning_m))
+    severe_below_cnt = int(np.count_nonzero(severe_below_mask))
+    severe_below_pct = 100.0 * float(severe_below_cnt) / float(max(1, n_pts))
+
+    truncation = _detect_boundary_truncation(segmentation, cfg.boundary_truncation_margin_px)
 
     degenerate_flags: List[str] = []
     incomplete_indicators: List[str] = []
+    review_codes: List[str] = []
+    review_reasons: List[str] = []
+    informational_warnings: List[str] = []
     warnings: List[str] = []
+
+    def _add_review(code: str, msg: str) -> None:
+        if code not in review_codes:
+            review_codes.append(code)
+        review_reasons.append(msg)
+        warnings.append(msg)
+
+    def _add_info(msg: str) -> None:
+        informational_warnings.append(msg)
+        warnings.append(msg)
 
     aspect_lw = obb.length_m / max(obb.width_m, 1e-9)
     if aspect_lw >= float(cfg.extreme_aspect_ratio):
         degenerate_flags.append(f"razao_aspecto_extrema_{aspect_lw:.1f}x")
-        warnings.append(
-            f"Proporção extrema na base da OBB (L/W = {aspect_lw:.1f}×): nuvem pode estar quase colinear."
+        _add_review(
+            "degenerate_aspect_ratio",
+            f"Proporção extrema na base da OBB (L/W = {aspect_lw:.1f}×): nuvem pode estar quase colinear.",
         )
 
     if below_cnt > 0:
-        warnings.append(
-            f"Detectados {below_cnt} ponto(s) ({below_pct:.1f}%) significativamente abaixo do plano de apoio "
+        below_msg = (
+            f"Detectados {below_cnt} ponto(s) ({below_pct:.1f}%) abaixo da tolerância do plano de apoio "
             f"(min h = {min_h * 1000.0:.1f} mm < -{cfg.below_plane_warning_m * 1000.0:.1f} mm)."
         )
+        if severe_below_pct >= float(cfg.below_plane_review_pct) or severe_below_cnt >= int(cfg.below_plane_review_min_count):
+            _add_review("significant_points_below_plane", below_msg)
+        else:
+            _add_info(below_msg)
 
+    # Oclusão isolada da base é informativa (não requer revisão nem bloqueia quando o plano é válido)
     if base_gap > max(float(cfg.base_occlusion_gap_m), float(cfg.base_occlusion_ratio) * obb.height_m):
         incomplete_indicators.append("lacuna_na_base_junto_ao_plano")
-        warnings.append(
+        _add_info(
             f"Nenhuma observação próxima ao plano de apoio (altura mínima observada = {min_h * 1000.0:.1f} mm): "
             "base parcialmente ocluída; altura preservada a partir do plano (h = 0)."
         )
 
-    if occupied_octants <= 4:
+    if occupied_octants <= int(cfg.min_octants_for_reliable_distribution) or density_cm2 < float(cfg.min_density_per_cm2):
         incomplete_indicators.append(f"baixa_ocupacao_octantes_{occupied_octants}_de_8")
-        warnings.append(
-            f"Nuvem ocupa apenas {occupied_octants}/8 octantes ao redor do centro da OBB: "
-            "provável observação unilateral/oclusão parcial de faces."
+        _add_review(
+            "limited_spatial_distribution",
+            f"Distribuição espacial muito limitada ({occupied_octants}/8 octantes ocupados, "
+            f"densidade {density_cm2:.2f} pts/cm²): possível cobertura incompleta ou visão excessivamente parcial.",
+        )
+    elif occupied_octants <= 4:
+        incomplete_indicators.append(f"baixa_ocupacao_octantes_{occupied_octants}_de_8")
+        _add_info(
+            f"Nuvem ocupa {occupied_octants}/8 octantes ao redor do centro da OBB: "
+            "visão unilateral típica de câmera estéreo frontal (faces traseiras podem estar ocluídas)."
         )
 
-    if near_ratios["top_h_max"] < 0.01:
+    # Extremidades sustentadas por poucos pontos (laterais e topo; exclui base junto ao plano)
+    weak_lateral = [
+        k for k in ("length_neg_end", "length_pos_end", "width_neg_end", "width_pos_end")
+        if near_counts[k] < int(cfg.min_extremity_points) or near_ratios[k] < float(cfg.min_extremity_ratio)
+    ]
+    weak_top = (
+        near_ratios["top_h_max"] < float(cfg.min_top_extremity_ratio)
+        or near_counts["top_h_max"] < int(cfg.min_top_extremity_points)
+    )
+    if weak_top:
         incomplete_indicators.append("poucos_pontos_no_topo")
-        warnings.append(
-            "Menos de 1% dos pontos estão próximos ao topo da bounding box; topo pode estar esparso ou afetado por outlier."
+    if weak_lateral or weak_top:
+        fragile_desc = ", ".join(weak_lateral + (["top_h_max"] if weak_top else []))
+        _add_review(
+            "sparse_extremity_support",
+            f"Extremidade(s) sustentada(s) por poucos pontos ({fragile_desc}): "
+            "risco de outlier pontual ou borda esparsa deformando a OBB.",
         )
 
-    if cov_pct is not None and cov_pct < 50.0:
+    if cov_pct is not None and cov_pct < float(cfg.low_coverage_review_pct):
         incomplete_indicators.append(f"cobertura_profundidade_baixa_{cov_pct:.1f}pct")
-        warnings.append(
-            f"Cobertura de profundidade na máscara visual é de {cov_pct:.1f}%: extremidades não reconstruídas podem subestimar dimensões."
+        _add_review(
+            "insufficient_depth_coverage",
+            f"Cobertura de profundidade insuficiente na máscara visual ({cov_pct:.1f}% < "
+            f"{cfg.low_coverage_review_pct:.1f}%): extremidades sem disparidade podem subestimar dimensões.",
+        )
+
+    if truncation["touches_image_border"] or truncation["touches_roi_border"]:
+        incomplete_indicators.append("possivel_truncamento_borda_ou_roi")
+        edges_str = ", ".join(truncation["edges_touched"])
+        _add_review(
+            "possible_boundary_truncation",
+            f"Objeto toca os limites da imagem/ROI ({edges_str}): possível truncamento espacial com subestimação.",
         )
 
     robust_cmp: Optional[RobustDimensionComparison] = None
@@ -1002,16 +1209,17 @@ def _evaluate_dimensional_quality(
             cfg=cfg,
         )
         if robust_cmp.has_significant_discrepancy:
-            warnings.append(
+            _add_review(
+                "significant_percentile_discrepancy",
                 f"Discrepância relevante entre extensão observada e estimativa robusta por percentis "
                 f"(P{cfg.robust_lower_percentile:.0f}–P{cfg.robust_upper_percentile:.0f}): "
                 f"máx Δ = {robust_cmp.max_abs_diff_mm:.1f} mm ({robust_cmp.max_rel_diff_pct:.1f}%). "
                 "Possível influência de outliers residuais ou cobertura incompleta nas extremidades; "
-                "dimensões observadas mantidas por segurança."
+                "dimensões observadas mantidas por segurança.",
             )
 
     if non_finite_rejected_count > 0:
-        warnings.append(
+        _add_info(
             f"Descartados {non_finite_rejected_count} ponto(s) não finito(s) antes do cálculo da OBB."
         )
 
@@ -1028,12 +1236,17 @@ def _evaluate_dimensional_quality(
         observed_height_span_m=span_h,
         base_gap_m=base_gap,
         near_extremity_ratios=near_ratios,
+        near_extremity_counts=near_counts,
+        boundary_truncation=truncation,
         below_plane_count=below_cnt,
         below_plane_pct=below_pct,
         min_signed_height_m=min_h,
         degenerate_flags=degenerate_flags,
         robust_comparison=robust_cmp,
         incomplete_coverage_indicators=incomplete_indicators,
+        review_codes=review_codes,
+        review_reasons=review_reasons,
+        informational_warnings=informational_warnings,
         failure_codes=[],
         warnings=warnings,
     )
@@ -1278,6 +1491,28 @@ def _infer_physical_compatibility_status(reconstruction: ReconstructionResult) -
     return "unknown_physical_compatibility"
 
 
+def recommend_packaging_for_obb(
+    obb: OrientedBoundingBox3D,
+    recommender: Optional[PackageRecommender] = None,
+    packaging_params: Optional[PackagingParams] = None,
+) -> RecommendationResult:
+    """Executa o ``PackageRecommender`` para uma ``OrientedBoundingBox3D`` (m -> cm, margem única)."""
+    pkg_cfg = packaging_params if packaging_params is not None else PackagingParams()
+    active_rec = (
+        recommender
+        if recommender is not None
+        else PackageRecommender(catalog_path=pkg_cfg.catalog_path)
+    )
+    return active_rec.recommend(
+        length=obb.length_cm,
+        width=obb.width_cm,
+        height=obb.height_cm,
+        margin_per_face=float(pkg_cfg.margin_per_face_cm),
+        wall_thickness=float(pkg_cfg.wall_thickness_cm),
+        min_occupancy_threshold=float(pkg_cfg.min_occupancy_threshold_pct),
+    )
+
+
 def measure_object_from_reconstruction(
     reconstruction: ReconstructionResult,
     measurement_config: Optional[MeasurementConfig] = None,
@@ -1287,11 +1522,16 @@ def measure_object_from_reconstruction(
     is_synthetic: bool = False,
     is_offline_diagnostic: bool = False,
 ) -> MeasurementResult:
-    """Executa a medição 3D e recomendação de embalagem consumindo ``ReconstructionResult``.
+    """Executa a medição 3D e avalia prontidão para recomendação consumindo ``ReconstructionResult``.
 
     Respeita integralmente ``reconstruction.eligibility`` sem duplicar regras da Issue #4.
-    Quando inelegível, bloqueia dimensões automáticas e recomendação, expondo motivos
-    de bloqueio e preservando diagnósticos disponíveis.
+    Distingue:
+        - ``blocked``: medição bloqueada por elegibilidade ou geometria degenerada.
+        - ``estimated_requires_review``: OBB e diagnósticos preservados, mas recomendação
+          automática suprimida por indícios de qualidade insuficiente (pronto para revisão
+          ou nova captura na Issue #7).
+        - ``estimated_no_critical_alerts``: recomendação automática executada (ainda não
+          validada fisicamente até a Issue #8).
     """
     t0 = time.perf_counter()
     cfg = measurement_config if measurement_config is not None else MeasurementConfig()
@@ -1328,7 +1568,17 @@ def measure_object_from_reconstruction(
             below_plane_pct=0.0,
             min_signed_height_m=None,
             failure_codes=list(elig.blocking_codes),
+            informational_warnings=list(elig.advisory_warnings),
             warnings=list(elig.advisory_warnings),
+        )
+        readiness = RecommendationReadiness(
+            status=MeasurementQualityStatus.BLOCKED,
+            automatic_recommendation_allowed=False,
+            requires_operator_review=True,
+            suggested_operator_action="recapture_required",
+            informational_warnings=list(elig.advisory_warnings),
+            blocking_codes=list(elig.blocking_codes),
+            blocking_reasons=list(elig.blocking_reasons),
         )
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return MeasurementResult(
@@ -1337,6 +1587,8 @@ def measure_object_from_reconstruction(
             eligibility=elig,
             bounding_box=None,
             quality=diag_qual,
+            quality_status=MeasurementQualityStatus.BLOCKED,
+            recommendation_readiness=readiness,
             recommendation=None,
             recommendation_context="blocked",
             is_synthetic=bool(is_synthetic),
@@ -1355,7 +1607,6 @@ def measure_object_from_reconstruction(
 
     plane = reconstruction.plane_result.plane
     if plane is None:
-        # Fallback defensivo caso ReconstructionResult tenha sido montado manualmente sem plano
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         reason = "Plano de apoio ausente apesar de elegibilidade marcada."
         diag_qual = DimensionalQuality(
@@ -1377,12 +1628,22 @@ def measure_object_from_reconstruction(
             failure_codes=["missing_support_plane"],
             warnings=[reason],
         )
+        readiness = RecommendationReadiness(
+            status=MeasurementQualityStatus.BLOCKED,
+            automatic_recommendation_allowed=False,
+            requires_operator_review=True,
+            suggested_operator_action="recapture_required",
+            blocking_codes=["missing_support_plane"],
+            blocking_reasons=[reason],
+        )
         return MeasurementResult(
             success=False,
             status="failed",
             eligibility=elig,
             bounding_box=None,
             quality=diag_qual,
+            quality_status=MeasurementQualityStatus.BLOCKED,
+            recommendation_readiness=readiness,
             recommendation=None,
             recommendation_context="blocked",
             is_synthetic=bool(is_synthetic),
@@ -1410,12 +1671,23 @@ def measure_object_from_reconstruction(
         for w in quality.warnings:
             if w not in all_warnings:
                 all_warnings.append(w)
+        readiness = RecommendationReadiness(
+            status=MeasurementQualityStatus.BLOCKED,
+            automatic_recommendation_allowed=False,
+            requires_operator_review=True,
+            suggested_operator_action="recapture_required",
+            informational_warnings=list(elig.advisory_warnings),
+            blocking_codes=list(quality.failure_codes),
+            blocking_reasons=[fail_reason or "Geometria degenerada para OBB 3D."],
+        )
         return MeasurementResult(
             success=False,
             status="degenerate_geometry",
             eligibility=elig,
             bounding_box=None,
             quality=quality,
+            quality_status=MeasurementQualityStatus.BLOCKED,
+            recommendation_readiness=readiness,
             recommendation=None,
             recommendation_context="blocked",
             is_synthetic=bool(is_synthetic),
@@ -1429,28 +1701,54 @@ def measure_object_from_reconstruction(
             compute_time_ms=elapsed_ms,
         )
 
-    # 3. Integração com PackageRecommender (m -> cm, margem aplicada uma única vez na Issue #6)
+    # 3. Classificação de prontidão da recomendação
+    info_msgs = list(quality.informational_warnings)
+    for w in elig.advisory_warnings:
+        if w not in info_msgs:
+            info_msgs.append(w)
+
+    requires_review = len(quality.review_codes) > 0
+    if requires_review:
+        q_status = MeasurementQualityStatus.ESTIMATED_REQUIRES_REVIEW
+        readiness = RecommendationReadiness(
+            status=q_status,
+            automatic_recommendation_allowed=False,
+            requires_operator_review=True,
+            suggested_operator_action="review_or_recapture",
+            review_codes=list(quality.review_codes),
+            review_reasons=list(quality.review_reasons),
+            informational_warnings=info_msgs,
+        )
+    else:
+        q_status = MeasurementQualityStatus.ESTIMATED_NO_CRITICAL_ALERTS
+        readiness = RecommendationReadiness(
+            status=q_status,
+            automatic_recommendation_allowed=True,
+            requires_operator_review=False,
+            suggested_operator_action="proceed_unvalidated_provisional",
+            review_codes=[],
+            review_reasons=[],
+            informational_warnings=info_msgs,
+        )
+
+    # 4. Integração condicional com PackageRecommender (m -> cm, margem única na Issue #6)
     rec_result: Optional[RecommendationResult] = None
     rec_warnings: List[str] = []
-    if run_recommendation:
+    if run_recommendation and readiness.automatic_recommendation_allowed:
         try:
-            active_rec = (
-                recommender
-                if recommender is not None
-                else PackageRecommender(catalog_path=pkg_cfg.catalog_path)
-            )
-            rec_result = active_rec.recommend(
-                length=obb.length_cm,
-                width=obb.width_cm,
-                height=obb.height_cm,
-                margin_per_face=float(pkg_cfg.margin_per_face_cm),
-                wall_thickness=float(pkg_cfg.wall_thickness_cm),
-                min_occupancy_threshold=float(pkg_cfg.min_occupancy_threshold_pct),
+            rec_result = recommend_packaging_for_obb(
+                obb=obb,
+                recommender=recommender,
+                packaging_params=pkg_cfg,
             )
         except Exception as exc:
             rec_warnings.append(f"Falha ao executar recomendador de embalagens: {exc}")
 
-    if is_synthetic:
+    if requires_review:
+        rec_ctx = "requires_review_suppressed"
+    elif rec_result is None:
+        rec_ctx = "none"
+    elif is_synthetic:
         rec_ctx = "demonstracao_sintetica"
     elif is_offline_diagnostic or phys_status == "unknown_physical_compatibility":
         rec_ctx = "diagnostico_offline_nao_validado"
@@ -1469,8 +1767,10 @@ def measure_object_from_reconstruction(
         eligibility=elig,
         bounding_box=obb,
         quality=quality,
+        quality_status=q_status,
+        recommendation_readiness=readiness,
         recommendation=rec_result,
-        recommendation_context=rec_ctx if rec_result is not None else "none",
+        recommendation_context=rec_ctx,
         is_synthetic=bool(is_synthetic),
         dimensional_accuracy_validated=False,
         physical_compatibility_status=phys_status,
@@ -1541,9 +1841,11 @@ def _assemble_projection_result(
     vertices_2d: np.ndarray,
     vertices_valid: np.ndarray,
     vertices_depth_m: np.ndarray,
-    edges_def: Tuple[Tuple[int, int], ...],
+    edges_out: List[ProjectedEdge],
+    edge_samples: int,
+    uses_curved_polylines: bool,
 ) -> BoundingBoxProjectionResult:
-    """Valida vértices no quadro, recorta arestas e contabiliza métricas de projeção."""
+    """Valida vértices no quadro e contabiliza métricas de projeção."""
     w, h = int(image_size[0]), int(image_size[1])
     in_frame = np.zeros((8,), dtype=bool)
     for i in range(8):
@@ -1551,60 +1853,9 @@ def _assemble_projection_result(
             u, v = float(vertices_2d[i, 0]), float(vertices_2d[i, 1])
             in_frame[i] = (0.0 <= u <= float(w - 1)) and (0.0 <= v <= float(h - 1))
 
-    edges_out: List[ProjectedEdge] = []
-    drawn_cnt = 0
-    clipped_cnt = 0
-    invalid_cnt = 0
-
-    for edge in edges_def:
-        i0, i1 = int(edge[0]), int(edge[1])
-        role = BBOX_EDGE_ROLES[edge]
-        if not (vertices_valid[i0] and vertices_valid[i1]):
-            edges_out.append(
-                ProjectedEdge(
-                    edge_indices=edge,
-                    role=role,
-                    valid=False,
-                    visible=False,
-                    clipped=False,
-                )
-            )
-            invalid_cnt += 1
-            continue
-
-        clip_res = _clip_segment_liang_barsky(
-            (vertices_2d[i0, 0], vertices_2d[i0, 1]),
-            (vertices_2d[i1, 0], vertices_2d[i1, 1]),
-            width=w,
-            height=h,
-        )
-        if clip_res is None:
-            edges_out.append(
-                ProjectedEdge(
-                    edge_indices=edge,
-                    role=role,
-                    valid=True,
-                    visible=False,
-                    clipped=False,
-                )
-            )
-            continue
-
-        cp0, cp1, was_clipped = clip_res
-        drawn_cnt += 1
-        if was_clipped:
-            clipped_cnt += 1
-        edges_out.append(
-            ProjectedEdge(
-                edge_indices=edge,
-                role=role,
-                valid=True,
-                visible=True,
-                clipped=was_clipped,
-                p0_px=cp0,
-                p1_px=cp1,
-            )
-        )
+    drawn_cnt = sum(1 for e in edges_out if e.valid and e.visible)
+    clipped_cnt = sum(1 for e in edges_out if e.valid and e.visible and e.clipped)
+    invalid_cnt = sum(1 for e in edges_out if not e.valid)
 
     warnings: List[str] = []
     valid_v_cnt = int(np.count_nonzero(vertices_valid))
@@ -1632,6 +1883,8 @@ def _assemble_projection_result(
         drawn_edge_count=drawn_cnt,
         clipped_edge_count=clipped_cnt,
         invalid_edge_count=invalid_cnt,
+        edge_samples=int(edge_samples),
+        uses_curved_polylines=bool(uses_curved_polylines),
         warnings=warnings,
     )
 
@@ -1642,7 +1895,7 @@ def project_bounding_box_to_rectified_left(
     image_size: Tuple[int, int],
     min_depth_m: float = 1e-3,
 ) -> BoundingBoxProjectionResult:
-    """Projeta os 8 vértices e 12 arestas sobre a imagem esquerda retificada via ``P1``.
+    """Projeta os 8 vértices e 12 arestas retas sobre a imagem esquerda retificada via ``P1``.
 
     Os vértices 3D da OBB já estão no referencial da câmera esquerda retificada;
     portanto NÃO reaplica ``R1`` nem coeficientes de distorção ``D_left``.
@@ -1674,13 +1927,53 @@ def project_bounding_box_to_rectified_left(
             pts_2d[i] = uv
             valid[i] = True
 
+    edges_out: List[ProjectedEdge] = []
+    for edge in obb.edges:
+        i0, i1 = int(edge[0]), int(edge[1])
+        role = BBOX_EDGE_ROLES[edge]
+        if not (valid[i0] and valid[i1]):
+            edges_out.append(
+                ProjectedEdge(edge_indices=edge, role=role, valid=False, visible=False, clipped=False)
+            )
+            continue
+
+        clip_res = _clip_segment_liang_barsky(
+            (pts_2d[i0, 0], pts_2d[i0, 1]),
+            (pts_2d[i1, 0], pts_2d[i1, 1]),
+            width=w,
+            height=h,
+        )
+        if clip_res is None:
+            edges_out.append(
+                ProjectedEdge(edge_indices=edge, role=role, valid=True, visible=False, clipped=False)
+            )
+            continue
+
+        cp0, cp1, was_clipped = clip_res
+        edges_out.append(
+            ProjectedEdge(
+                edge_indices=edge,
+                role=role,
+                valid=True,
+                visible=True,
+                clipped=was_clipped,
+                p0_px=cp0,
+                p1_px=cp1,
+                polyline_segments=[[cp0, cp1]],
+                sampled_points_2d=np.array([pts_2d[i0], pts_2d[i1]], dtype=np.float64),
+                sample_count=2,
+            )
+        )
+
     return _assemble_projection_result(
         target_space="rectified_left",
         image_size=(w, h),
         vertices_2d=pts_2d,
         vertices_valid=valid,
         vertices_depth_m=depths,
-        edges_def=obb.edges,
+        edges_out=edges_out,
+        edge_samples=2,
+        uses_curved_polylines=False,
     )
 
 
@@ -1691,14 +1984,17 @@ def project_bounding_box_to_original_left(
     D_left: np.ndarray,
     image_size: Tuple[int, int],
     min_depth_m: float = 1e-3,
+    edge_samples: int = 24,
 ) -> BoundingBoxProjectionResult:
-    """Projeta os 8 vértices e 12 arestas sobre a imagem esquerda original (não retificada).
+    """Projeta os 8 vértices e 12 arestas amostradas como polilinhas na imagem esquerda original.
 
     Etapas:
         1. Converte os vértices do referencial retificado para o original da câmera
            esquerda via ``X_orig = R1^T · X_rect``.
-        2. Valida finitude e ``Z_orig > min_depth_m`` antes de projetar.
-        3. Projeta com ``cv2.projectPoints(X_orig, rvec=0, tvec=0, K_left, D_left)``.
+        2. Valida finitude e ``Z_orig > min_depth_m`` antes de projetar os vértices.
+        3. Amostra ``edge_samples`` pontos 3D ao longo de cada aresta válida,
+           transforma por ``R1^T``, projeta com ``cv2.projectPoints(..., K_left, D_left)``
+           e recorta cada subsegmento válido ao quadro sem conectar através de amostras inválidas.
     """
     r1 = np.asarray(R1, dtype=np.float64)
     k_l = np.asarray(K_left, dtype=np.float64)
@@ -1714,6 +2010,9 @@ def project_bounding_box_to_original_left(
         raise ProjectionError(f"image_size inválido: {image_size!r}.")
     if not np.isfinite(min_depth_m) or float(min_depth_m) <= 0.0:
         raise ProjectionError("min_depth_m deve ser finito e > 0.")
+    m_samples = int(edge_samples)
+    if m_samples < 2:
+        raise ProjectionError("edge_samples deve ser >= 2.")
 
     verts_rect = np.asarray(obb.vertices_3d_m, dtype=np.float64).reshape(8, 3)
     finite_rect = np.all(np.isfinite(verts_rect), axis=1)
@@ -1727,9 +2026,9 @@ def project_bounding_box_to_original_left(
     valid = np.zeros((8,), dtype=bool)
     valid_idx = np.flatnonzero(pre_valid)
 
+    rvec = np.zeros((3, 1), dtype=np.float64)
+    tvec = np.zeros((3, 1), dtype=np.float64)
     if len(valid_idx) > 0:
-        rvec = np.zeros((3, 1), dtype=np.float64)
-        tvec = np.zeros((3, 1), dtype=np.float64)
         proj, _ = cv2.projectPoints(
             verts_orig[valid_idx].reshape(-1, 1, 3),
             rvec,
@@ -1744,13 +2043,114 @@ def project_bounding_box_to_original_left(
                 pts_2d[idx] = uv
                 valid[idx] = True
 
+    ts = np.linspace(0.0, 1.0, m_samples, dtype=np.float64)[:, None]
+    edges_out: List[ProjectedEdge] = []
+    for edge in obb.edges:
+        i0, i1 = int(edge[0]), int(edge[1])
+        role = BBOX_EDGE_ROLES[edge]
+        if not (valid[i0] and valid[i1]):
+            edges_out.append(
+                ProjectedEdge(
+                    edge_indices=edge,
+                    role=role,
+                    valid=False,
+                    visible=False,
+                    clipped=False,
+                    sample_count=m_samples,
+                )
+            )
+            continue
+
+        # Amostragem 3D no referencial retificado e transformação R1^T
+        pts_edge_rect = (1.0 - ts) * verts_rect[i0][None, :] + ts * verts_rect[i1][None, :]
+        pts_edge_orig = (r1.T @ pts_edge_rect.T).T
+        samp_pre_valid = (
+            np.all(np.isfinite(pts_edge_orig), axis=1)
+            & (pts_edge_orig[:, 2] > float(min_depth_m))
+        )
+        samp_2d = np.full((m_samples, 2), np.nan, dtype=np.float64)
+        samp_valid = np.zeros((m_samples,), dtype=bool)
+        s_idx = np.flatnonzero(samp_pre_valid)
+        if len(s_idx) > 0:
+            s_proj, _ = cv2.projectPoints(
+                pts_edge_orig[s_idx].reshape(-1, 1, 3),
+                rvec,
+                tvec,
+                k_l,
+                d_l,
+            )
+            s_proj_2d = s_proj.reshape(-1, 2)
+            for k, idx in enumerate(s_idx):
+                uv = s_proj_2d[k]
+                if np.all(np.isfinite(uv)):
+                    samp_2d[idx] = uv
+                    samp_valid[idx] = True
+
+        polylines: List[List[Tuple[float, float]]] = []
+        current_poly: List[Tuple[float, float]] = []
+        any_clipped = False
+
+        for k in range(m_samples - 1):
+            if not (samp_valid[k] and samp_valid[k + 1]):
+                if len(current_poly) >= 2:
+                    polylines.append(current_poly)
+                current_poly = []
+                continue
+
+            clip_res = _clip_segment_liang_barsky(
+                (float(samp_2d[k, 0]), float(samp_2d[k, 1])),
+                (float(samp_2d[k + 1, 0]), float(samp_2d[k + 1, 1])),
+                width=w,
+                height=h,
+            )
+            if clip_res is None:
+                if len(current_poly) >= 2:
+                    polylines.append(current_poly)
+                current_poly = []
+                continue
+
+            cp0, cp1, seg_clipped = clip_res
+            if seg_clipped:
+                any_clipped = True
+            if not current_poly:
+                current_poly = [cp0, cp1]
+            else:
+                last_pt = current_poly[-1]
+                if np.hypot(cp0[0] - last_pt[0], cp0[1] - last_pt[1]) <= 1e-4:
+                    current_poly.append(cp1)
+                else:
+                    if len(current_poly) >= 2:
+                        polylines.append(current_poly)
+                    current_poly = [cp0, cp1]
+
+        if len(current_poly) >= 2:
+            polylines.append(current_poly)
+
+        visible = len(polylines) > 0
+        edges_out.append(
+            ProjectedEdge(
+                edge_indices=edge,
+                role=role,
+                valid=True,
+                visible=visible,
+                clipped=any_clipped,
+                p0_px=polylines[0][0] if visible else None,
+                p1_px=polylines[-1][-1] if visible else None,
+                polyline_segments=polylines,
+                sampled_points_2d=samp_2d,
+                sample_count=m_samples,
+            )
+        )
+
     return _assemble_projection_result(
         target_space="original_left",
         image_size=(w, h),
         vertices_2d=pts_2d,
         vertices_valid=valid,
         vertices_depth_m=depths,
-        edges_def=obb.edges,
+        edges_out=edges_out,
+        edge_samples=m_samples,
+        uses_curved_polylines=(m_samples > 2),
     )
 
 
@@ -1813,14 +2213,21 @@ def render_bounding_box_projection(
         "height": (11, 158, 245),   # Amber (#F59E0B em BGR)
     }
 
-    # Desenha arestas válidas e visíveis (recortadas ao quadro)
+    # Desenha arestas válidas e visíveis (polilinhas contínuas recortadas ou segmentos retos)
     for edge in projection.edges:
-        if not (edge.valid and edge.visible) or edge.p0_px is None or edge.p1_px is None:
+        if not (edge.valid and edge.visible):
             continue
-        p0 = (int(round(edge.p0_px[0])), int(round(edge.p0_px[1])))
-        p1 = (int(round(edge.p1_px[0])), int(round(edge.p1_px[1])))
         color = role_colors_bgr.get(edge.role, (203, 213, 225))
-        cv2.line(canvas, p0, p1, color, 2, cv2.LINE_AA)
+        if edge.polyline_segments:
+            for poly in edge.polyline_segments:
+                if len(poly) < 2:
+                    continue
+                pts_arr = np.round(np.asarray(poly, dtype=np.float64)).astype(np.int32).reshape(-1, 1, 2)
+                cv2.polylines(canvas, [pts_arr], False, color, 2, cv2.LINE_AA)
+        elif edge.p0_px is not None and edge.p1_px is not None:
+            p0 = (int(round(edge.p0_px[0])), int(round(edge.p0_px[1])))
+            p1 = (int(round(edge.p1_px[0])), int(round(edge.p1_px[1])))
+            cv2.line(canvas, p0, p1, color, 2, cv2.LINE_AA)
 
     # Desenha vértices válidos dentro do quadro
     for i in range(8):
@@ -1843,7 +2250,7 @@ def render_bounding_box_projection(
         for role in ("length", "width", "height"):
             candidates = [
                 e for e in projection.edges
-                if e.role == role and e.valid and e.visible and e.p0_px is not None and e.p1_px is not None
+                if e.role == role and e.valid and e.visible and (e.polyline_segments or (e.p0_px is not None and e.p1_px is not None))
             ]
             if not candidates:
                 continue
@@ -1854,8 +2261,14 @@ def render_bounding_box_projection(
                     + float(projection.vertices_depth_m[e.edge_indices[1]])
                 ),
             )
-            mx = int(round(0.5 * (best_edge.p0_px[0] + best_edge.p1_px[0]))) + offsets_px[role][0]
-            my = int(round(0.5 * (best_edge.p0_px[1] + best_edge.p1_px[1]))) + offsets_px[role][1]
+            if best_edge.polyline_segments:
+                longest_poly = max(best_edge.polyline_segments, key=len)
+                mid_pt = longest_poly[len(longest_poly) // 2]
+                mx = int(round(mid_pt[0])) + offsets_px[role][0]
+                my = int(round(mid_pt[1])) + offsets_px[role][1]
+            else:
+                mx = int(round(0.5 * (best_edge.p0_px[0] + best_edge.p1_px[0]))) + offsets_px[role][0]  # type: ignore[index]
+                my = int(round(0.5 * (best_edge.p0_px[1] + best_edge.p1_px[1]))) + offsets_px[role][1]  # type: ignore[index]
             _draw_pill_label(canvas, dim_cm_map[role], (mx, my), role_colors_bgr[role])
 
     if tag_text:
