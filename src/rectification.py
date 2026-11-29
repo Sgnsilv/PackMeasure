@@ -107,7 +107,13 @@ class RectificationConfig:
 
 @dataclass
 class RectificationMaps:
-    """Matrizes de projeção, mapas de remapeamento e máscaras de validade."""
+    """Matrizes de projeção, mapas de remapeamento e máscaras de validade.
+
+    Nota:
+        ``valid_overlap_mask_pct`` mede a interseção ``valid_mask_left & valid_mask_right``
+        na mesma coordenada ``(x, y)`` (referência em disparidade ``d = 0``), não devendo
+        ser usada como restrição para correspondências com disparidade não nula.
+    """
 
     R1: np.ndarray
     R2: np.ndarray
@@ -126,6 +132,7 @@ class RectificationMaps:
     image_size: Tuple[int, int]  # (width, height)
     alpha: float
     zero_disparity: bool
+    interpolation: int
     focal_length_px: float
     baseline_rect_m: float
     cx_left: float
@@ -200,18 +207,65 @@ def _compute_valid_mask(
     map2: np.ndarray,
     width: int,
     height: int,
+    interpolation: int = cv2.INTER_LINEAR,
 ) -> np.ndarray:
-    """Identifica pixels da imagem retificada oriundos de regiões válidas da original."""
-    ones = np.full((height, width), 255, dtype=np.uint8)
-    remapped = cv2.remap(
-        ones,
-        map1,
-        map2,
-        interpolation=cv2.INTER_NEAREST,
-        borderMode=cv2.BORDER_CONSTANT,
-        borderValue=0,
+    """Identifica pixels da imagem retificada com vizinhança totalmente válida.
+
+    Considera o suporte do método de interpolação aplicado no ``cv2.remap`` para
+    evitar que pixels próximos à borda incorporem valores da borda artificial
+    (``borderValue=0``):
+    - ``INTER_NEAREST``: exige apenas que o pixel amostrado caia dentro da imagem.
+    - ``INTER_LINEAR`` / ``INTER_AREA``: remapeia máscara 255 com ``INTER_LINEAR``
+      e exige ``remapped == 255`` (todos os 4 vizinhos bilineares válidos).
+    - ``INTER_CUBIC``: exige suporte 4×4 dentro da imagem (``[1, W-2] × [1, H-2]``).
+    - ``INTER_LANCZOS4``: exige suporte 8×8 dentro da imagem (``[3, W-4] × [3, H-4]``).
+    """
+    if interpolation == cv2.INTER_NEAREST:
+        ones = np.full((height, width), 255, dtype=np.uint8)
+        remapped = cv2.remap(
+            ones,
+            map1,
+            map2,
+            interpolation=cv2.INTER_NEAREST,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=0,
+        )
+        return remapped == 255
+
+    if interpolation in (cv2.INTER_LINEAR, cv2.INTER_AREA):
+        ones = np.full((height, width), 255, dtype=np.uint8)
+        remapped = cv2.remap(
+            ones,
+            map1,
+            map2,
+            interpolation=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=0,
+        )
+        return remapped == 255
+
+    finite_maps = np.isfinite(map1) & np.isfinite(map2)
+    if interpolation == cv2.INTER_CUBIC:
+        return (
+            finite_maps
+            & (map1 >= 1.0)
+            & (map1 <= float(width) - 2.0)
+            & (map2 >= 1.0)
+            & (map2 <= float(height) - 2.0)
+        )
+
+    if interpolation == cv2.INTER_LANCZOS4:
+        return (
+            finite_maps
+            & (map1 >= 3.0)
+            & (map1 <= float(width) - 4.0)
+            & (map2 >= 3.0)
+            & (map2 <= float(height) - 4.0)
+        )
+
+    raise RectificationConfigError(
+        f"Modo de interpolação não suportado para cálculo de máscara: {interpolation!r}."
     )
-    return remapped > 0
 
 
 # ============================================================================
@@ -251,7 +305,10 @@ class StereoRectifier:
             hasher.update(str(arr_f64.shape).encode("ascii"))
             hasher.update(arr_f64.tobytes())
 
-        meta = f"{calibration.image_size[0]}x{calibration.image_size[1]}|{float(config.alpha):.8f}|{int(config.zero_disparity)}"
+        meta = (
+            f"{calibration.image_size[0]}x{calibration.image_size[1]}|"
+            f"{float(config.alpha):.8f}|{int(config.zero_disparity)}|{int(config.interpolation)}"
+        )
         hasher.update(meta.encode("ascii"))
         return hasher.hexdigest()
 
@@ -327,6 +384,19 @@ class StereoRectifier:
         R = calibration.R.astype(np.float64)
         T = calibration.T.astype(np.float64).reshape(3, 1)
 
+        for mat_name, mat in [
+            ("K_left", K_left),
+            ("D_left", D_left),
+            ("K_right", K_right),
+            ("D_right", D_right),
+            ("R", R),
+            ("T", T),
+        ]:
+            if not np.all(np.isfinite(mat)):
+                raise RectificationError(
+                    f"Parâmetro de entrada {mat_name} da calibração contém valores não finitos (NaN ou Inf)."
+                )
+
         try:
             R1, R2, P1, P2, Q, roi1, roi2 = cv2.stereoRectify(
                 cameraMatrix1=K_left,
@@ -348,16 +418,116 @@ class StereoRectifier:
         except Exception as exc:
             raise RectificationError(f"Falha ao calcular mapas de retificação: {exc}") from exc
 
-        for mat_name, mat in [("R1", R1), ("R2", R2), ("P1", P1), ("P2", P2), ("Q", Q)]:
+        for mat_name, mat in [
+            ("R1", R1),
+            ("R2", R2),
+            ("P1", P1),
+            ("P2", P2),
+            ("Q", Q),
+            ("map1_left", map1_left),
+            ("map2_left", map2_left),
+            ("map1_right", map1_right),
+            ("map2_right", map2_right),
+        ]:
             if not np.all(np.isfinite(mat)):
-                raise RectificationError(f"Matriz retificada {mat_name} contém valores não finitos.")
+                raise RectificationError(f"Matriz/mapa retificado {mat_name} contém valores não finitos (NaN ou Inf).")
+
+        # Validação explícita da geometria estéreo horizontal compatível com StereoSGBM
+        fx1 = float(P1[0, 0])
+        fy1 = float(P1[1, 1])
+        fx2 = float(P2[0, 0])
+        fy2 = float(P2[1, 1])
+        cx_left = float(P1[0, 2])
+        cy_left = float(P1[1, 2])
+        cx_right = float(P2[0, 2])
+        cy_right = float(P2[1, 2])
+
+        for param_name, val in [
+            ("P1[0,0] (fx1)", fx1),
+            ("P1[1,1] (fy1)", fy1),
+            ("P2[0,0] (fx2)", fx2),
+            ("P2[1,1] (fy2)", fy2),
+            ("P1[0,2] (cx1)", cx_left),
+            ("P1[1,2] (cy1)", cy_left),
+            ("P2[0,2] (cx2)", cx_right),
+            ("P2[1,2] (cy2)", cy_right),
+        ]:
+            if not np.isfinite(val):
+                raise RectificationError(f"Parâmetro geométrico retificado {param_name} não é finito.")
+
+        if fx1 <= 1e-6 or fy1 <= 1e-6 or fx2 <= 1e-6 or fy2 <= 1e-6:
+            raise RectificationError(
+                f"Distâncias focais retificadas inválidas ou não positivas: "
+                f"fx1={fx1:.4f}, fy1={fy1:.4f}, fx2={fx2:.4f}, fy2={fy2:.4f}."
+            )
+
+        if abs(fx1 - fx2) > 1e-3 * max(1.0, abs(fx1)) or abs(fy1 - fy2) > 1e-3 * max(1.0, abs(fy1)):
+            raise RectificationError(
+                f"Matrizes P1 e P2 possuem distâncias focais inconsistentes após retificação: "
+                f"(fx1={fx1:.3f}, fy1={fy1:.3f}) vs (fx2={fx2:.3f}, fy2={fy2:.3f})."
+            )
+
+        if abs(cy_left - cy_right) > 1e-3:
+            raise RectificationError(
+                f"Linhas epipolares não estão alinhadas horizontalmente: cy1={cy_left:.4f} px != cy2={cy_right:.4f} px."
+            )
+
+        if abs(float(P1[0, 3])) > 1e-6 or abs(float(P1[1, 3])) > 1e-6 or abs(float(P2[2, 3])) > 1e-6:
+            raise RectificationError(
+                "Matrizes de projeção P1/P2 apresentam componentes de translação espúrios incompatíveis com retificação padrão."
+            )
+
+        tx_rect_m = float(P2[0, 3]) / fx2
+        ty_rect_m = float(P2[1, 3]) / fy2
+        if not (np.isfinite(tx_rect_m) and np.isfinite(ty_rect_m)):
+            raise RectificationError("Componentes de translação retificada (Tx, Ty) não são finitos.")
+
+        if abs(ty_rect_m) > 1e-6 or abs(float(P2[1, 3])) > 1e-4:
+            raise RectificationError(
+                f"Retificação resultou em configuração estéreo vertical/não horizontal "
+                f"(P2[1,3]={float(P2[1, 3]):.5f}, Ty_rect={ty_rect_m:.6f} m), "
+                "incompatível com o algoritmo StereoSGBM (busca horizontal)."
+            )
+
+        # Baseline horizontal com sinal preservado (sem abs()): arranjo esquerdo->direito exige Tx_rect < 0
+        baseline_rect_m = float(-tx_rect_m)
+        if not np.isfinite(baseline_rect_m):
+            raise RectificationError("Baseline horizontal retificada não é finita.")
+        if abs(baseline_rect_m) <= 1e-6:
+            raise RectificationError(
+                f"Baseline horizontal retificada é nula ({baseline_rect_m:.6e} m); "
+                "impossível triangular profundidade horizontalmente."
+            )
+        if baseline_rect_m < 0.0:
+            raise RectificationError(
+                f"Baseline horizontal retificada negativa (baseline_rect={baseline_rect_m:.5f} m, "
+                f"Tx_rect={tx_rect_m:.5f} m). Verifique se as câmeras esquerda e direita estão invertidas "
+                "ou se a convenção de T na calibração é incompatível com StereoSGBM."
+            )
+
+        q32 = float(Q[3, 2])
+        if not np.isfinite(q32) or q32 <= 1e-6:
+            raise RectificationError(
+                f"Matriz Q incompatível com baseline horizontal positiva: Q[3,2]={q32!r}."
+            )
+        expected_q32 = 1.0 / baseline_rect_m
+        if abs(q32 - expected_q32) > 1e-3 * max(1.0, abs(q32)):
+            raise RectificationError(
+                f"Inconsistência entre Q[3,2]={q32:.6f} e 1/baseline_rect={expected_q32:.6f}."
+            )
+
+        focal_length_px = fx1
 
         roi_left = tuple(int(v) for v in roi1)
         roi_right = tuple(int(v) for v in roi2)
         common_roi = _compute_common_roi(roi_left, roi_right)  # type: ignore[arg-type]
 
-        valid_mask_left = _compute_valid_mask(map1_left, map2_left, width, height)
-        valid_mask_right = _compute_valid_mask(map1_right, map2_right, width, height)
+        valid_mask_left = _compute_valid_mask(
+            map1_left, map2_left, width, height, interpolation=cfg.interpolation
+        )
+        valid_mask_right = _compute_valid_mask(
+            map1_right, map2_right, width, height, interpolation=cfg.interpolation
+        )
 
         total_pixels = float(width * height)
         valid_area_left_pct = 100.0 * float(np.count_nonzero(valid_mask_left)) / total_pixels
@@ -369,16 +539,6 @@ class StereoRectifier:
 
         rows_both_valid = np.any(valid_mask_left, axis=1) & np.any(valid_mask_right, axis=1)
         epipolar_row_overlap_pct = 100.0 * float(np.count_nonzero(rows_both_valid)) / float(height)
-
-        focal_length_px = float(P1[0, 0])
-        if abs(focal_length_px) < 1e-6:
-            raise RectificationError("Distância focal retificada P1[0,0] inválida ou nula.")
-
-        cx_left = float(P1[0, 2])
-        cy_left = float(P1[1, 2])
-        cx_right = float(P2[0, 2])
-        cy_right = float(P2[1, 2])
-        baseline_rect_m = float(-P2[0, 3] / P2[0, 0])
 
         compute_time_ms = (time.perf_counter() - t0) * 1000.0
 
@@ -400,6 +560,7 @@ class StereoRectifier:
             image_size=image_size,
             alpha=float(cfg.alpha),
             zero_disparity=bool(cfg.zero_disparity),
+            interpolation=int(cfg.interpolation),
             focal_length_px=focal_length_px,
             baseline_rect_m=baseline_rect_m,
             cx_left=cx_left,

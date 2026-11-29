@@ -130,6 +130,11 @@ def parse_arguments() -> argparse.Namespace:
         action="store_true",
         help="Executa toda a bateria comparativa e exportação de artefatos da Issue #3.",
     )
+    grp_io.add_argument(
+        "--run-consistent-validation",
+        action="store_true",
+        help="Reexecuta diagnósticos nos pares consistentes com a calibração, compara máscaras brutas vs conservadoras e valida disparidades negativas/Q.",
+    )
 
     grp_rect = parser.add_argument_group("Retificação Estéreo")
     grp_rect.add_argument("--alpha", type=float, default=1.0, help="Parâmetro alpha do stereoRectify (-1 ou 0..1).")
@@ -167,6 +172,11 @@ def parse_arguments() -> argparse.Namespace:
         help="Modo de agregação do StereoSGBM.",
     )
     grp_sgbm.add_argument("--grayscale", action="store_true", help="Converte imagens para escala de cinza antes do SGBM.")
+    grp_sgbm.add_argument(
+        "--no-conservative-masks",
+        action="store_true",
+        help="Desativa erosão conservadora da vizinhança SGBM nas bordas retificadas.",
+    )
     grp_sgbm.add_argument("--lrc-check", action="store_true", help="Avalia consistência esquerda-direita explícita (flip).")
     grp_sgbm.add_argument("--lrc-filter", action="store_true", help="Filtra pixels inconsistentes no LRC explícito.")
     grp_sgbm.add_argument("--lrc-threshold", type=float, default=1.5, help="Tolerância LRC em pixels.")
@@ -438,7 +448,10 @@ def run_single_pipeline(
             "resolved_mode": disp_res.resolved_mode_name,
         },
         "disparity_range_estimate": asdict(range_est) if range_est is not None else None,
+        "searchable_area_pct": disp_res.searchable_area_pct,
+        "border_margin_px": disp_res.border_margin_px,
         "disparity_full_stats": asdict(disp_res.stats_full),
+        "disparity_searchable_stats": asdict(disp_res.stats_searchable) if disp_res.stats_searchable is not None else None,
         "disparity_compute_time_ms": disp_res.compute_time_ms,
         "lrc": {
             "checked_pixels": disp_res.lrc_result.checked_pixels,
@@ -453,6 +466,7 @@ def run_single_pipeline(
         "depth_config": asdict(depth_cfg),
         "depth_formula": asdict(depth_res.formula_metadata),
         "depth_full_stats": asdict(depth_res.stats_full),
+        "depth_searchable_stats": asdict(depth_res.stats_searchable) if depth_res.stats_searchable is not None else None,
         "depth_rejected_non_finite": depth_res.rejected_non_finite_count,
         "depth_rejected_non_physical": depth_res.rejected_non_physical_count,
         "depth_compute_time_ms": depth_res.compute_time_ms,
@@ -467,21 +481,28 @@ def print_pipeline_report(report: Dict[str, Any]) -> None:
     """Imprime relatório legível de uma execução completa no terminal."""
     r = report["rectification"]
     ds = report["disparity_full_stats"]
+    ds_s = report.get("disparity_searchable_stats")
     zs = report["depth_full_stats"]
+    zs_s = report.get("depth_searchable_stats")
     sc = report["sgbm_config"]
+    rng = report.get("disparity_range_estimate")
 
     print("-" * 96)
     print(f"Par: {report['pair_id']} | Calibração: {report['calibration']}")
+    print("  [Aviso] Resultados dependem da compatibilidade entre geometria da captura e calibração.")
     print(
         f"  Retificação: alpha={r['alpha']:.2f}, ZERO_DISP={r['zero_disparity']}, "
         f"f_rect={r['focal_length_px']:.1f} px, B={r['baseline_rect_m']:.4f} m, "
         f"dcx={r['principal_point_delta_x']:.1f} px"
     )
     print(
-        f"  Sobreposição: valid_L={r['valid_area_left_pct']:.1f}%, valid_R={r['valid_area_right_pct']:.1f}%, "
-        f"mask_overlap={r['valid_overlap_mask_pct']:.1f}%, common_roi={r['common_roi_area_pct']:.1f}%, "
-        f"linhas_epipolares={r['epipolar_row_overlap_pct']:.1f}%"
+        f"  Regiões: valid_L={r['valid_area_left_pct']:.1f}%, valid_R={r['valid_area_right_pct']:.1f}%, "
+        f"sobrep_mesma_coord(d=0)={r['valid_overlap_mask_pct']:.1f}%, "
+        f"regiao_pesquisavel(SGBM)={_fmt_opt(report.get('searchable_area_pct'), 1, '%')}, "
+        f"common_roi={r['common_roi_area_pct']:.1f}% (margem={report.get('border_margin_px', 0)} px)"
     )
+    if rng is not None and rng.get("clipped_to_max_range") and rng.get("clipping_warning"):
+        print(f"  [Aviso Faixa] {rng['clipping_warning']}")
     if report["chessboard_alignment"] is not None:
         ca = report["chessboard_alignment"]
         print(
@@ -491,11 +512,13 @@ def print_pipeline_report(report: Dict[str, Any]) -> None:
         )
     print(
         f"  SGBM: mode={sc['resolved_mode']}, bs={sc['block_size']}, minD={sc['min_disparity']}, "
-        f"numD={sc['num_disparities']}, P1={sc['resolved_p1']}, P2={sc['resolved_p2']}, "
-        f"uniq={sc['uniqueness_ratio']}, d12={sc['disp12_max_diff']}"
+        f"numD={sc['num_disparities']}, cons_masks={sc.get('use_conservative_masks', True)}, "
+        f"P1={sc['resolved_p1']}, P2={sc['resolved_p2']}, uniq={sc['uniqueness_ratio']}, d12={sc['disp12_max_diff']}"
     )
+    disp_search_str = f" / pesquisável={ds_s['valid_pct_reference']:.1f}%" if ds_s is not None else ""
     print(
-        f"  Disparidade (img inteira / ref válida): {ds['valid_pct_total']:.1f}% / {ds['valid_pct_reference']:.1f}% | "
+        f"  Disparidade (img / retif_L{'' if not disp_search_str else ' / pesq'}): "
+        f"{ds['valid_pct_total']:.1f}% / {ds['valid_pct_reference']:.1f}%{disp_search_str} | "
         f"med={_fmt_opt(ds['median_px'], 1, ' px')} [P05={_fmt_opt(ds['p05_px'], 1)}, P95={_fmt_opt(ds['p95_px'], 1)}]"
     )
     if report["lrc"] is not None:
@@ -505,8 +528,10 @@ def print_pipeline_report(report: Dict[str, Any]) -> None:
             f"({lrc['consistent_pixels']}/{lrc['checked_pixels']}), "
             f"med|Δd|={_fmt_opt(lrc['median_abs_diff_px'], 3, ' px')}"
         )
+    z_search_str = f" / pesquisável={zs_s['valid_pct_reference']:.1f}%" if zs_s is not None else ""
     print(
-        f"  Profundidade Z (img inteira / ref válida): {zs['valid_pct_total']:.1f}% / {zs['valid_pct_reference']:.1f}% | "
+        f"  Profundidade Z (img / retif_L{'' if not z_search_str else ' / pesq'}): "
+        f"{zs['valid_pct_total']:.1f}% / {zs['valid_pct_reference']:.1f}%{z_search_str} | "
         f"min={_fmt_opt(zs['min_m'], 3, 'm')}, med={_fmt_opt(zs['median_m'], 3, 'm')}, "
         f"P05={_fmt_opt(zs['p05_m'], 3, 'm')}, P95={_fmt_opt(zs['p95_m'], 3, 'm')}, max={_fmt_opt(zs['max_m'], 3, 'm')} | "
         f"dist_eucl_med={_fmt_opt(zs['euclidean_median_m'], 3, 'm')}"
@@ -899,9 +924,234 @@ def run_issue3_suite(output_dir: Path, args: argparse.Namespace) -> int:
     return 0
 
 
+def run_consistent_validation(output_dir: Path, args: argparse.Namespace) -> int:
+    """Reexecuta diagnósticos nos pares consistentes com a calibração.
+
+    Inclui:
+    1. Validação de retificação B vs D nos 24 pares comuns.
+    2. Comparação de cobertura antes (INTER_NEAREST sem erosão) vs depois
+       (INTER_LINEAR + máscaras conservadoras de vizinhança SGBM).
+    3. Diagnóstico pontual com disparidades negativas (zero_disparity=False) e
+       verificação de coerência métrica da matriz Q contra zero_disparity=True.
+    """
+    if not DEFAULT_CALIB_B.exists() or not DEFAULT_CALIB_D.exists():
+        logger.error("Arquivos experiment_B.npz ou experiment_D.npz não encontrados.")
+        return 1
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    calib_b = StereoCalibrationResult.load(DEFAULT_CALIB_B)
+    calib_d = StereoCalibrationResult.load(DEFAULT_CALIB_D)
+    rectifier = StereoRectifier()
+
+    print("=" * 96)
+    print("PACKMEASURE — VALIDAÇÃO NOS PARES CONSISTENTES (REVISÃO ISSUE #3)")
+    print("=" * 96)
+    print("Nota: Pares de objetos capturados antes da calibração (19:47-19:53) não são")
+    print("otimizados aqui devido à movimentação física documentada entre sessões.")
+
+    # 1. Alinhamento em 24 pares comuns
+    print("\n[1/3] RETIFICAÇÃO NOS 24 PARES COMUNS (B vs D)")
+    common_pids, cl_list, cr_list = _collect_common_calib_corners(calib_b, calib_d)
+    rect_configs = [
+        RectificationConfig(alpha=0.5, zero_disparity=True),
+        RectificationConfig(alpha=1.0, zero_disparity=True),
+        RectificationConfig(alpha=1.0, zero_disparity=False),
+    ]
+    rect_summary: List[Dict[str, Any]] = []
+    for rcfg in rect_configs:
+        for cal_label, cal_obj in [("Exp_B", calib_b), ("Exp_D", calib_d)]:
+            maps, _ = rectifier.get_maps(cal_obj, rcfg)
+            align = evaluate_chessboard_rectification_alignment(
+                cl_list, cr_list, cal_obj, maps, pair_ids=common_pids
+            )
+            item = {
+                "calibration": cal_label,
+                "alpha": rcfg.alpha,
+                "zero_disparity": rcfg.zero_disparity,
+                "focal_length_px": maps.focal_length_px,
+                "baseline_rect_m": maps.baseline_rect_m,
+                "principal_point_delta_x": maps.principal_point_delta_x,
+                "valid_area_left_pct": maps.valid_area_left_pct,
+                "valid_overlap_same_xy_pct": maps.valid_overlap_mask_pct,
+                "in_frame_pct": align.in_frame_pct,
+                "mean_abs_dy_px": align.mean_abs_dy_px,
+                "median_abs_dy_px": align.median_abs_dy_px,
+                "p95_abs_dy_px": align.p95_abs_dy_px,
+                "max_abs_dy_px": align.max_abs_dy_px,
+            }
+            rect_summary.append(item)
+            print(
+                f"  {cal_label:<5} a={rcfg.alpha:4.1f} ZD={str(rcfg.zero_disparity):<5} | "
+                f"valid_L={maps.valid_area_left_pct:5.1f}% ov(d=0)={maps.valid_overlap_mask_pct:5.1f}% | "
+                f"med|dy|={align.median_abs_dy_px:.3f} p95={align.p95_abs_dy_px:.3f} max={align.max_abs_dy_px:.3f} px"
+            )
+
+    # 2. Comparação de cobertura antes vs depois + disparidades negativas e coerência Q
+    consistent_pairs = [
+        "calib_20261128_202719_572",
+        "calib_20261128_202801_637",
+    ]
+    depth_cfg = DepthConfig(min_depth_m=float(args.min_depth), max_depth_m=float(args.max_depth))
+
+    mask_comparison: List[Dict[str, Any]] = []
+    negative_disp_checks: List[Dict[str, Any]] = []
+
+    print("\n[2/3] COMPARAÇÃO DE COBERTURA: MÁSCARA BRUTA (ANTES) vs CONSERVADORA (DEPOIS)")
+    for pid in consistent_pairs:
+        lp = DEFAULT_CALIB_PAIRS_DIR / f"{pid}_left.png"
+        rp = DEFAULT_CALIB_PAIRS_DIR / f"{pid}_right.png"
+        il = cv2.imread(str(lp))
+        ir = cv2.imread(str(rp))
+        if il is None or ir is None:
+            continue
+
+        for cal_label, cal_obj in [("experiment_B", calib_b), ("experiment_D", calib_d)]:
+            # Antes: INTER_NEAREST + sem erosão SGBM
+            rcfg_before = RectificationConfig(alpha=1.0, zero_disparity=True, interpolation=cv2.INTER_NEAREST)
+            sgbm_before = SGBMConfig(
+                block_size=7, disp12_max_diff=2, uniqueness_ratio=10,
+                speckle_window_size=100, speckle_range=2, pre_filter_cap=31,
+                mode="SGBM_3WAY", use_conservative_masks=False, compute_lrc=False,
+            )
+            rep_before = run_single_pipeline(
+                pid, il, ir, cal_obj, f"{cal_label}_antes",
+                rcfg_before, sgbm_before, depth_cfg,
+                use_auto_range=True, range_min_z=args.range_min_z, range_max_z=args.range_max_z,
+                max_num_disparities=args.max_num_disparities, rectifier=rectifier,
+            )
+
+            # Depois: INTER_LINEAR + máscaras conservadoras (bs//2 + 1)
+            rcfg_after = RectificationConfig(alpha=1.0, zero_disparity=True, interpolation=cv2.INTER_LINEAR)
+            sgbm_after = SGBMConfig(
+                block_size=7, disp12_max_diff=2, uniqueness_ratio=10,
+                speckle_window_size=100, speckle_range=2, pre_filter_cap=31,
+                mode="SGBM_3WAY", use_conservative_masks=True, compute_lrc=True,
+            )
+            rep_after = run_single_pipeline(
+                pid, il, ir, cal_obj, f"{cal_label}_depois",
+                rcfg_after, sgbm_after, depth_cfg,
+                use_auto_range=True, range_min_z=args.range_min_z, range_max_z=args.range_max_z,
+                max_num_disparities=args.max_num_disparities, rectifier=rectifier,
+                export_prefix=output_dir / f"{pid}_{cal_label}_conservadora",
+            )
+
+            br_b = rep_before["board_roi"]
+            br_a = rep_after["board_roi"]
+            comp_entry = {
+                "pair_id": pid,
+                "calibration": cal_label,
+                "before_valid_L_pct": rep_before["rectification"]["valid_area_left_pct"],
+                "after_valid_L_pct": rep_after["rectification"]["valid_area_left_pct"],
+                "before_searchable_pct": rep_before["searchable_area_pct"],
+                "after_searchable_pct": rep_after["searchable_area_pct"],
+                "before_z_valid_total_pct": rep_before["depth_full_stats"]["valid_pct_total"],
+                "after_z_valid_total_pct": rep_after["depth_full_stats"]["valid_pct_total"],
+                "before_z_valid_searchable_pct": rep_before["depth_searchable_stats"]["valid_pct_reference"],
+                "after_z_valid_searchable_pct": rep_after["depth_searchable_stats"]["valid_pct_reference"],
+                "before_board_z_med_m": br_b["depth_stats"]["median_m"] if br_b else None,
+                "after_board_z_med_m": br_a["depth_stats"]["median_m"] if br_a else None,
+                "before_corner_err_z_mm": br_b["corner_abs_z_err_median_m"] * 1000.0 if (br_b and br_b["corner_abs_z_err_median_m"] is not None) else None,
+                "after_corner_err_z_mm": br_a["corner_abs_z_err_median_m"] * 1000.0 if (br_a and br_a["corner_abs_z_err_median_m"] is not None) else None,
+            }
+            mask_comparison.append(comp_entry)
+            print(
+                f"  {pid} ({cal_label}) | "
+                f"Antes: pesq={comp_entry['before_searchable_pct']:.2f}%, Z_tot={comp_entry['before_z_valid_total_pct']:.2f}%, "
+                f"Z/pesq={comp_entry['before_z_valid_searchable_pct']:.2f}%, errZ={_fmt_opt(comp_entry['before_corner_err_z_mm'], 2, 'mm')} | "
+                f"Depois: pesq={comp_entry['after_searchable_pct']:.2f}%, Z_tot={comp_entry['after_z_valid_total_pct']:.2f}%, "
+                f"Z/pesq={comp_entry['after_z_valid_searchable_pct']:.2f}%, errZ={_fmt_opt(comp_entry['after_corner_err_z_mm'], 2, 'mm')}"
+            )
+
+    print("\n[3/3] DIAGNÓSTICO DE DISPARIDADES NEGATIVAS (zero_disparity=False) E COERÊNCIA DA MATRIZ Q")
+    for pid in consistent_pairs:
+        lp = DEFAULT_CALIB_PAIRS_DIR / f"{pid}_left.png"
+        rp = DEFAULT_CALIB_PAIRS_DIR / f"{pid}_right.png"
+        il = cv2.imread(str(lp))
+        ir = cv2.imread(str(rp))
+        if il is None or ir is None:
+            continue
+
+        for cal_label, cal_obj in [("experiment_B", calib_b), ("experiment_D", calib_d)]:
+            rcfg_pos = RectificationConfig(alpha=1.0, zero_disparity=True)
+            rcfg_neg = RectificationConfig(alpha=1.0, zero_disparity=False)
+            sgbm_tpl = SGBMConfig(
+                block_size=7, disp12_max_diff=2, uniqueness_ratio=10,
+                speckle_window_size=100, speckle_range=2, pre_filter_cap=31,
+                mode="SGBM_3WAY", use_conservative_masks=True, compute_lrc=True,
+            )
+            rep_pos = run_single_pipeline(
+                pid, il, ir, cal_obj, f"{cal_label}_ZD_True",
+                rcfg_pos, sgbm_tpl, depth_cfg,
+                use_auto_range=True, range_min_z=args.range_min_z, range_max_z=args.range_max_z,
+                max_num_disparities=args.max_num_disparities, rectifier=rectifier,
+            )
+            rep_neg = run_single_pipeline(
+                pid, il, ir, cal_obj, f"{cal_label}_ZD_False_neg_disp",
+                rcfg_neg, sgbm_tpl, depth_cfg,
+                use_auto_range=True, range_min_z=args.range_min_z, range_max_z=args.range_max_z,
+                max_num_disparities=args.max_num_disparities, rectifier=rectifier,
+                export_prefix=output_dir / f"{pid}_{cal_label}_neg_disp",
+            )
+            neg_entry = {
+                "pair_id": pid,
+                "calibration": cal_label,
+                "dcx_px": rep_neg["rectification"]["principal_point_delta_x"],
+                "q33": rep_neg["depth_formula"]["q33"],
+                "min_disparity": rep_neg["sgbm_config"]["min_disparity"],
+                "max_disparity_inclusive": rep_neg["disparity_range_estimate"]["max_disparity_inclusive"],
+                "disp_p05_px": rep_neg["disparity_full_stats"]["p05_px"],
+                "disp_median_px": rep_neg["disparity_full_stats"]["median_px"],
+                "disp_p95_px": rep_neg["disparity_full_stats"]["p95_px"],
+                "searchable_pct": rep_neg["searchable_area_pct"],
+                "overlap_same_xy_pct": rep_neg["rectification"]["valid_overlap_mask_pct"],
+                "z_valid_total_pct": rep_neg["depth_full_stats"]["valid_pct_total"],
+                "z_valid_searchable_pct": rep_neg["depth_searchable_stats"]["valid_pct_reference"],
+                "z_med_pos_zd_m": rep_pos["depth_full_stats"]["median_m"],
+                "z_med_neg_zd_m": rep_neg["depth_full_stats"]["median_m"],
+                "board_z_gt_pos_m": rep_pos["board_roi"]["board_z_gt_median_m"] if rep_pos["board_roi"] else None,
+                "board_z_gt_neg_m": rep_neg["board_roi"]["board_z_gt_median_m"] if rep_neg["board_roi"] else None,
+                "board_z_sgbm_pos_m": rep_pos["board_roi"]["depth_stats"]["median_m"] if rep_pos["board_roi"] else None,
+                "board_z_sgbm_neg_m": rep_neg["board_roi"]["depth_stats"]["median_m"] if rep_neg["board_roi"] else None,
+                "neg_corners_matched": rep_neg["board_roi"]["corners_matched"] if rep_neg["board_roi"] else 0,
+                "neg_corner_err_z_mm": (
+                    rep_neg["board_roi"]["corner_abs_z_err_median_m"] * 1000.0
+                    if (rep_neg["board_roi"] and rep_neg["board_roi"]["corner_abs_z_err_median_m"] is not None)
+                    else None
+                ),
+            }
+            negative_disp_checks.append(neg_entry)
+            print(
+                f"  {pid} ({cal_label}) | dcx={neg_entry['dcx_px']:.1f} px, Q33={neg_entry['q33']:.1f}, "
+                f"busca=[{neg_entry['min_disparity']}, {neg_entry['max_disparity_inclusive']}], "
+                f"d_med={_fmt_opt(neg_entry['disp_median_px'], 1, ' px')} | "
+                f"Z_tab_pos={_fmt_opt(neg_entry['board_z_sgbm_pos_m'], 3, 'm')} vs "
+                f"Z_tab_neg={_fmt_opt(neg_entry['board_z_sgbm_neg_m'], 3, 'm')} "
+                f"(cantos={neg_entry['neg_corners_matched']}/54, errZ={_fmt_opt(neg_entry['neg_corner_err_z_mm'], 2, 'mm')})"
+            )
+
+    out_json = output_dir / "consistent_validation_summary.json"
+    out_json.write_text(
+        json.dumps(
+            {
+                "rectification_24_pairs": rect_summary,
+                "mask_coverage_before_vs_after": mask_comparison,
+                "negative_disparity_and_Q_coherence": negative_disp_checks,
+            },
+            indent=2,
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    print(f"\nResumo da validação consistente exportado em: {out_json}")
+    return 0
+
+
 def main() -> int:
     args = parse_arguments()
     output_dir = Path(args.output_dir)
+
+    if args.run_consistent_validation:
+        return run_consistent_validation(output_dir, args)
 
     if args.run_suite:
         return run_issue3_suite(output_dir, args)
@@ -938,6 +1188,7 @@ def main() -> int:
         pre_filter_cap=int(args.pre_filter_cap),
         mode=args.mode,
         use_grayscale=bool(args.grayscale),
+        use_conservative_masks=not bool(args.no_conservative_masks),
         compute_lrc=bool(args.lrc_check or args.lrc_filter),
         apply_lrc_filter=bool(args.lrc_filter),
         lrc_max_diff_px=float(args.lrc_threshold),

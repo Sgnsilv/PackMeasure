@@ -48,6 +48,8 @@ from src.depth import (
     render_depth_visualization,
 )
 from src.disparity import (
+    INT16_MAX_DISPARITY,
+    INT16_MIN_DISPARITY,
     SGBM_MODES,
     DisparityConfigError,
     DisparityError,
@@ -58,6 +60,8 @@ from src.disparity import (
     SGBMConfig,
     compute_disparity,
     compute_disparity_stats,
+    compute_searchable_mask,
+    erode_valid_mask_for_sgbm,
     estimate_disparity_range,
     render_disparity_visualization,
 )
@@ -156,6 +160,8 @@ __all__ = [
     "evaluate_chessboard_rectification_alignment",
     "evaluate_pair_chessboard_alignment",
     # Módulo de disparidade
+    "INT16_MAX_DISPARITY",
+    "INT16_MIN_DISPARITY",
     "SGBM_MODES",
     "DisparityConfigError",
     "DisparityError",
@@ -166,6 +172,8 @@ __all__ = [
     "SGBMConfig",
     "compute_disparity",
     "compute_disparity_stats",
+    "compute_searchable_mask",
+    "erode_valid_mask_for_sgbm",
     "estimate_disparity_range",
     "render_disparity_visualization",
     # Módulo de profundidade

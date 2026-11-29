@@ -257,6 +257,16 @@ def _render_cv_pipeline_expander(captured_pair: Optional[StereoPair], pair_label
                 render_html(render_camera_viewport_placeholder("Mapa de Profundidade (Z)", "Aguardando triangulação Q", kind="pointcloud"))
             return
 
+        render_html("""
+        <div class="pm-card-subtle" style="margin-bottom: 0.75rem; border-left: 3px solid #F59E0B;">
+            <div style="font-size: 0.8rem; color: #E2E8F0; line-height: 1.4;">
+                <strong>Aviso de compatibilidade geométrica:</strong> Os mapas de retificação, disparidade e profundidade
+                dependem da compatibilidade entre a montagem física das câmeras no momento da captura e a calibração selecionada.
+                Caso as câmeras tenham sido movidas entre sessões, haverá desalinhamento epipolar vertical e perda de correspondência.
+            </div>
+        </div>
+        """)
+
         calib_files = _list_available_calibration_files()
         if not calib_files:
             st.warning("Nenhum arquivo de calibração (.npz) encontrado em data/calibration/.")
@@ -320,6 +330,12 @@ def _render_cv_pipeline_expander(captured_pair: Optional[StereoPair], pair_label
                 speckle_range = st.number_input("speckleRange:", 0, 32, 2, 1, key="cv_spk_rng")
                 pre_filter_cap = st.slider("preFilterCap:", 1, 63, 31, 1, key="cv_prefilt")
                 use_gray = st.checkbox("Entrada em escala de cinza", value=False, key="cv_gray")
+                use_conservative_masks = st.checkbox(
+                    "Máscaras conservadoras (borda SGBM)",
+                    value=True,
+                    help="Erode as regiões válidas por (blockSize // 2) + 1 px para evitar contaminação na borda da retificação.",
+                    key="cv_cons_masks",
+                )
                 compute_lrc = st.checkbox("Avaliar LRC (flip L↔R)", value=True, key="cv_lrc_chk")
                 apply_lrc_filter = st.checkbox("Filtrar pixels reprovados no LRC", value=False, disabled=not compute_lrc, key="cv_lrc_flt")
                 lrc_thresh = st.number_input("Limiar LRC (px):", 0.5, 5.0, 1.5, 0.25, disabled=not compute_lrc, key="cv_lrc_thr")
@@ -333,6 +349,25 @@ def _render_cv_pipeline_expander(captured_pair: Optional[StereoPair], pair_label
                     p1_manual = int(st.number_input("P1:", min_value=0, max_value=50000, value=1176, step=50, key="cv_p1"))
                 with cp2:
                     p2_manual = int(st.number_input("P2 (> P1):", min_value=1, max_value=200000, value=4704, step=100, key="cv_p2"))
+
+        # Validação explícita dos limites de profundidade (sem correção silenciosa)
+        if not (np.isfinite(min_depth_m) and np.isfinite(max_depth_m)) or float(min_depth_m) <= 0.0 or float(min_depth_m) >= float(max_depth_m):
+            st.error(
+                f"Limites físicos de profundidade Z inconsistentes: "
+                f"mínimo ({min_depth_m:.2f} m) deve ser > 0 e estritamente menor que o máximo ({max_depth_m:.2f} m)."
+            )
+            return
+
+        if use_auto_disp and (
+            not (np.isfinite(range_min_z) and np.isfinite(range_max_z))
+            or float(range_min_z) <= 0.0
+            or float(range_min_z) >= float(range_max_z)
+        ):
+            st.error(
+                f"Limites de profundidade para busca SGBM inconsistentes: "
+                f"Z mín. ({range_min_z:.2f} m) deve ser > 0 e estritamente menor que Z máx. ({range_max_z:.2f} m)."
+            )
+            return
 
         # Execução do pipeline com cache de mapas em session_state
         if "stereo_rectifier" not in st.session_state or st.session_state["stereo_rectifier"] is None:
@@ -349,7 +384,7 @@ def _render_cv_pipeline_expander(captured_pair: Optional[StereoPair], pair_label
                 range_est = estimate_disparity_range(
                     maps,
                     min_depth_m=float(range_min_z),
-                    max_depth_m=float(max(range_min_z + 0.1, range_max_z)),
+                    max_depth_m=float(range_max_z),
                     max_num_disparities=512,
                 )
                 eff_min_disp = range_est.min_disparity
@@ -372,6 +407,7 @@ def _render_cv_pipeline_expander(captured_pair: Optional[StereoPair], pair_label
                 pre_filter_cap=int(pre_filter_cap),
                 mode=sgbm_mode,
                 use_grayscale=bool(use_gray),
+                use_conservative_masks=bool(use_conservative_masks),
                 compute_lrc=bool(compute_lrc),
                 apply_lrc_filter=bool(apply_lrc_filter and compute_lrc),
                 lrc_max_diff_px=float(lrc_thresh),
@@ -386,7 +422,7 @@ def _render_cv_pipeline_expander(captured_pair: Optional[StereoPair], pair_label
 
             depth_cfg = DepthConfig(
                 min_depth_m=float(min_depth_m),
-                max_depth_m=float(max(min_depth_m + 0.05, max_depth_m)),
+                max_depth_m=float(max_depth_m),
             )
             depth_res: DepthResult = estimate_depth(disp_res, maps, config=depth_cfg)
 
@@ -400,6 +436,9 @@ def _render_cv_pipeline_expander(captured_pair: Optional[StereoPair], pair_label
         except Exception as exc:
             st.error(f"Falha no processamento estéreo: {exc}")
             return
+
+        if range_est is not None and range_est.clipped_to_max_range and range_est.clipping_warning:
+            st.warning(range_est.clipping_warning)
 
         if board_align is not None and board_align.median_abs_dy_px > 3.0:
             st.warning(
@@ -453,9 +492,15 @@ def _render_cv_pipeline_expander(captured_pair: Optional[StereoPair], pair_label
             disp_vis = render_disparity_visualization(disp_res.disparity_px, disp_res.valid_mask)
             st.image(cv2.cvtColor(disp_vis, cv2.COLOR_BGR2RGB), caption="Mapa de disparidade StereoSGBM (escala em pixels; cinza escuro = sem correspondência)", width="stretch")
             ds = disp_res.stats_full
+            ds_search = disp_res.stats_searchable
+            disp_sub = (
+                f"{format_ptbr_num(ds_search.valid_pct_reference, 1)}% da região pesquisável"
+                if ds_search is not None
+                else f"{format_ptbr_num(ds.valid_pct_reference, 1)}% da área retificada"
+            )
             d1, d2, d3, d4 = st.columns(4)
             with d1:
-                render_html(render_metric_card("Disparidades válidas", f"{format_ptbr_num(ds.valid_pct_total, 1)}%", f"{format_ptbr_num(ds.valid_pct_reference, 1)}% da área retificada"))
+                render_html(render_metric_card("Disparidades válidas", f"{format_ptbr_num(ds.valid_pct_total, 1)}%", disp_sub))
             with d2:
                 render_html(render_metric_card("Mediana (d)", _fmt_pt_opt(ds.median_px, 1, " px"), f"média: {_fmt_pt_opt(ds.mean_px, 1, ' px')}"))
             with d3:
@@ -476,9 +521,15 @@ def _render_cv_pipeline_expander(captured_pair: Optional[StereoPair], pair_label
             )
             st.image(cv2.cvtColor(depth_vis, cv2.COLOR_BGR2RGB), caption="Mapa de profundidade métrica Z via matriz Q (unidades em metros; cinza escuro = inválido/NaN)", width="stretch")
             zs = depth_res.stats_full
+            zs_search = depth_res.stats_searchable
+            z_sub = (
+                f"{format_ptbr_num(zs_search.valid_pct_reference, 1)}% da região pesquisável"
+                if zs_search is not None
+                else f"{format_ptbr_num(zs.valid_pct_reference, 1)}% da área retificada"
+            )
             z1, z2, z3, z4 = st.columns(4)
             with z1:
-                render_html(render_metric_card("Profundidade válida", f"{format_ptbr_num(zs.valid_pct_total, 1)}%", f"{format_ptbr_num(zs.valid_pct_reference, 1)}% da área retificada"))
+                render_html(render_metric_card("Profundidade válida", f"{format_ptbr_num(zs.valid_pct_total, 1)}%", z_sub))
             with z2:
                 render_html(render_metric_card("Mediana Z", _fmt_pt_opt(zs.median_m, 3, " m"), f"dist. euclidiana med: {_fmt_pt_opt(zs.euclidean_median_m, 3, ' m')}"))
             with z3:
@@ -497,9 +548,21 @@ def _render_cv_pipeline_expander(captured_pair: Optional[StereoPair], pair_label
             with m1:
                 render_html(render_metric_card("Foco retificado", f"{format_ptbr_num(maps.focal_length_px, 1)} px", f"baseline: {format_ptbr_num(maps.baseline_rect_m * 100.0, 2)} cm"))
             with m2:
-                render_html(render_metric_card("Sobreposição máscara", f"{format_ptbr_num(maps.valid_overlap_mask_pct, 1)}%", f"common ROI: {format_ptbr_num(maps.common_roi_area_pct, 1)}%"))
+                render_html(
+                    render_metric_card(
+                        "Região pesquisável SGBM",
+                        f"{_fmt_pt_opt(disp_res.searchable_area_pct, 1, '%')}",
+                        f"margem borda: {disp_res.border_margin_px} px | Δcx: {format_ptbr_num(maps.principal_point_delta_x, 1)} px",
+                    )
+                )
             with m3:
-                render_html(render_metric_card("Linhas epipolares", f"{format_ptbr_num(maps.epipolar_row_overlap_pct, 1)}%", f"Δcx: {format_ptbr_num(maps.principal_point_delta_x, 1)} px"))
+                render_html(
+                    render_metric_card(
+                        "Sobrep. mesma coord. (d=0)",
+                        f"{format_ptbr_num(maps.valid_overlap_mask_pct, 1)}%",
+                        f"common ROI: {format_ptbr_num(maps.common_roi_area_pct, 1)}% | linhas: {format_ptbr_num(maps.epipolar_row_overlap_pct, 1)}%",
+                    )
+                )
             with m4:
                 total_ms = rect_res.remap_time_ms + disp_res.compute_time_ms + disp_res.lrc_time_ms + depth_res.compute_time_ms
                 render_html(render_metric_card("Tempo pipeline", f"{format_ptbr_num(total_ms, 1)} ms", f"SGBM: {format_ptbr_num(disp_res.compute_time_ms, 1)} ms"))

@@ -1,10 +1,11 @@
 """Módulo de cálculo e análise de disparidade estéreo (StereoSGBM) do PackMeasure.
 
 Fornece estimativa da faixa de disparidade a partir da geometria retificada,
-configuração validada do ``cv2.StereoSGBM_create``, conversão explícita de ponto
-fixo (escala ×16) para disparidade em pixels com preservação do mapa numérico
-original, filtragem de regiões inválidas sem preenchimento artificial, avaliação
-de consistência esquerda-direita (LRC) e visualização separada com barra de cores.
+configuração validada do ``cv2.StereoSGBM_create`` (incluindo limites de
+largura da imagem e representação ``int16`` de ponto fixo ×16), conversão
+explícita para disparidade em pixels com preservação do mapa numérico original,
+máscaras conservadoras de vizinhança, região efetivamente pesquisável,
+avaliação de consistência esquerda-direita (LRC) e visualização com barra de cores.
 """
 
 from __future__ import annotations
@@ -22,6 +23,13 @@ from src.rectification import RectificationMaps
 
 logger = logging.getLogger(__name__)
 
+# Limites exatos da representação int16 de ponto fixo (escala ×16) do OpenCV:
+# - No OpenCV, pixels inválidos recebem (minDisparity - 1) * 16.
+# - Como int16 varia em [-32768, 32767], minDisparity >= -2047 (pois (-2047-1)*16 = -32768)
+#   e max_disparity_inclusive <= 2047 (pois 2047*16 = 32752 <= 32767).
+INT16_MIN_DISPARITY: int = -2047
+INT16_MAX_DISPARITY: int = 2047
+
 # Mapeamento de modos suportados pelo StereoSGBM do OpenCV
 SGBM_MODES: Dict[str, int] = {
     "SGBM": cv2.STEREO_SGBM_MODE_SGBM,
@@ -30,6 +38,11 @@ SGBM_MODES: Dict[str, int] = {
     "HH4": cv2.STEREO_SGBM_MODE_HH4,
 }
 _INT_TO_SGBM_MODE: Dict[int, str] = {val: key for key, val in SGBM_MODES.items()}
+
+
+def _is_strict_int(value: object) -> bool:
+    """Retorna True apenas para inteiros reais (rejeitando ``bool``)."""
+    return isinstance(value, (int, np.integer)) and not isinstance(value, bool)
 
 
 # ============================================================================
@@ -72,6 +85,8 @@ class SGBMConfig:
         pre_filter_cap: Limite de saturação do pré-filtro Sobel-X (em ``[1, 63]``).
         mode: Modo SGBM (``'SGBM_3WAY'``, ``'SGBM'``, ``'HH'``, ``'HH4'`` ou constante int).
         use_grayscale: Se ``True``, converte imagens BGR para cinza (1 canal) antes do SGBM.
+        use_conservative_masks: Se ``True``, aplica erosão nas máscaras de validade
+            pela margem ``(block_size // 2) + 1`` para garantir vizinhança íntegra.
         compute_lrc: Se ``True``, executa validação explícita direita-esquerda por flip horizontal.
         apply_lrc_filter: Se ``True`` (e ``compute_lrc=True``), invalida pixels reprovados no LRC.
         lrc_max_diff_px: Tolerância máxima em pixels na verificação LRC explícita.
@@ -89,6 +104,7 @@ class SGBMConfig:
     pre_filter_cap: int = 31
     mode: Union[str, int] = "SGBM_3WAY"
     use_grayscale: bool = False
+    use_conservative_masks: bool = True
     compute_lrc: bool = False
     apply_lrc_filter: bool = False
     lrc_max_diff_px: float = 1.5
@@ -110,6 +126,8 @@ class SGBMConfig:
                 )
             return SGBM_MODES[key], key
 
+        if not _is_strict_int(self.mode):
+            raise DisparityConfigError(f"Modo SGBM inválido: {self.mode!r}.")
         mode_int = int(self.mode)
         if mode_int not in _INT_TO_SGBM_MODE:
             raise DisparityConfigError(
@@ -117,28 +135,59 @@ class SGBMConfig:
             )
         return mode_int, _INT_TO_SGBM_MODE[mode_int]
 
-    def validate(self, channels: int = 3) -> None:
-        """Valida todas as restrições matemáticas e do OpenCV para os parâmetros SGBM."""
+    def validate(self, channels: int = 3, image_width: Optional[int] = None) -> None:
+        """Valida todas as restrições do OpenCV, ``int16`` ×16 e largura da imagem."""
         if channels not in (1, 3):
-            raise DisparityConfigError(f"Número de canais inválido para SGBM: {channels} (esperado 1 ou 3).")
+            raise DisparityConfigError(
+                f"Número de canais inválido para SGBM: {channels} (esperado 1 ou 3)."
+            )
 
-        if not isinstance(self.min_disparity, (int, np.integer)):
-            raise DisparityConfigError(f"minDisparity deve ser inteiro, recebido: {self.min_disparity!r}.")
+        if not _is_strict_int(self.min_disparity):
+            raise DisparityConfigError(
+                f"minDisparity deve ser inteiro, recebido: {self.min_disparity!r}."
+            )
 
-        if not isinstance(self.num_disparities, (int, np.integer)) or int(self.num_disparities) <= 0:
+        if not _is_strict_int(self.num_disparities) or int(self.num_disparities) <= 0:
             raise DisparityConfigError(
                 f"numDisparities deve ser inteiro positivo (> 0), recebido: {self.num_disparities!r}."
             )
-        if int(self.num_disparities) % 16 != 0:
+        num_d = int(self.num_disparities)
+        if num_d % 16 != 0:
             raise DisparityConfigError(
                 f"numDisparities ({self.num_disparities}) deve ser múltiplo de 16."
             )
 
+        min_d = int(self.min_disparity)
+        max_d_inc = min_d + num_d - 1
+        if min_d < INT16_MIN_DISPARITY or max_d_inc > INT16_MAX_DISPARITY:
+            raise DisparityConfigError(
+                f"Faixa de disparidade [{min_d}, {max_d_inc}] excede os limites da representação "
+                f"int16 de ponto fixo (×16) do OpenCV ([{INT16_MIN_DISPARITY}, {INT16_MAX_DISPARITY}])."
+            )
+
+        if not _is_strict_int(self.block_size):
+            raise DisparityConfigError(f"blockSize deve ser inteiro, recebido: {self.block_size!r}.")
         bs = int(self.block_size)
         if bs < 1 or bs > 21 or bs % 2 == 0:
             raise DisparityConfigError(
                 f"blockSize ({self.block_size}) deve ser inteiro ímpar entre 1 e 21."
             )
+
+        if image_width is not None:
+            w = int(image_width)
+            if w <= bs:
+                raise DisparityConfigError(
+                    f"Largura da imagem ({w} px) insuficiente para blockSize={bs}."
+                )
+            if num_d >= w:
+                raise DisparityConfigError(
+                    f"numDisparities ({num_d}) deve ser estritamente menor que a largura da imagem ({w} px)."
+                )
+            if min_d > (w - 1) or max_d_inc < -(w - 1):
+                raise DisparityConfigError(
+                    f"Faixa de busca [{min_d}, {max_d_inc}] não possui interseção com o intervalo "
+                    f"geométrico possível em largura {w} px ([{-(w - 1)}, {w - 1}])."
+                )
 
         p1_val, p2_val = self.resolve_penalties(channels)
         if p1_val < 0:
@@ -146,18 +195,22 @@ class SGBMConfig:
         if p2_val <= p1_val:
             raise DisparityConfigError(f"P2 ({p2_val}) deve ser estritamente maior que P1 ({p1_val}).")
 
-        if int(self.disp12_max_diff) < -1:
-            raise DisparityConfigError(f"disp12MaxDiff ({self.disp12_max_diff}) deve ser >= -1.")
-        if int(self.uniqueness_ratio) < 0:
-            raise DisparityConfigError(f"uniquenessRatio ({self.uniqueness_ratio}) deve ser >= 0.")
-        if int(self.speckle_window_size) < 0:
-            raise DisparityConfigError(f"speckleWindowSize ({self.speckle_window_size}) deve ser >= 0.")
-        if int(self.speckle_range) < 0:
-            raise DisparityConfigError(f"speckleRange ({self.speckle_range}) deve ser >= 0.")
+        for fname, fval, min_val in [
+            ("disp12MaxDiff", self.disp12_max_diff, -1),
+            ("uniquenessRatio", self.uniqueness_ratio, 0),
+            ("speckleWindowSize", self.speckle_window_size, 0),
+            ("speckleRange", self.speckle_range, 0),
+        ]:
+            if not _is_strict_int(fval) or int(fval) < min_val:
+                raise DisparityConfigError(f"{fname} ({fval!r}) deve ser inteiro >= {min_val}.")
 
+        if not _is_strict_int(self.pre_filter_cap):
+            raise DisparityConfigError(f"preFilterCap ({self.pre_filter_cap!r}) deve ser inteiro.")
         cap = int(self.pre_filter_cap)
         if cap < 1 or cap > 63:
-            raise DisparityConfigError(f"preFilterCap ({self.pre_filter_cap}) deve estar no intervalo [1, 63].")
+            raise DisparityConfigError(
+                f"preFilterCap ({self.pre_filter_cap}) deve estar no intervalo [1, 63]."
+            )
 
         self.resolve_mode()
 
@@ -180,9 +233,13 @@ class DisparityRangeEstimate:
     raw_d_max_px: float
     min_disparity: int
     num_disparities: int
+    max_disparity_inclusive: int
+    max_disparity_exclusive: int
+    requested_num_disparities: int
     effective_z_min_m: Optional[float]
     effective_z_max_m: Optional[float]
     clipped_to_max_range: bool
+    clipping_warning: Optional[str] = None
 
 
 @dataclass
@@ -234,6 +291,85 @@ class DisparityResult:
     stats_full: DisparityStats
     compute_time_ms: float
     lrc_time_ms: float
+    effective_mask_left: Optional[np.ndarray] = None
+    effective_mask_right: Optional[np.ndarray] = None
+    searchable_mask_left: Optional[np.ndarray] = None
+    searchable_area_pct: Optional[float] = None
+    border_margin_px: int = 0
+    stats_searchable: Optional[DisparityStats] = None
+
+
+# ============================================================================
+# Máscaras Conservadoras e Região Efetivamente Pesquisável
+# ============================================================================
+
+
+def erode_valid_mask_for_sgbm(
+    mask: np.ndarray,
+    block_size: int,
+    include_prefilter_margin: bool = True,
+) -> Tuple[np.ndarray, int]:
+    """Erode uma máscara booleana pela vizinhança exigida pelo SGBM.
+
+    O pré-filtro Sobel-X opera sobre vizinhança 3×3 (margem 1 px) e a agregação
+    por blocos opera sobre ``block_size × block_size`` (margem ``block_size // 2``).
+    A erosão remove pixels cuja vizinhança encostaria em regiões inválidas (borda
+    preta da retificação), preservando apenas centros com suporte completo.
+    """
+    margin = (int(block_size) // 2) + (1 if include_prefilter_margin else 0)
+    mask_bool = mask.astype(bool)
+    if margin <= 0:
+        return mask_bool.copy(), 0
+
+    ksize = 2 * margin + 1
+    kernel = np.ones((ksize, ksize), dtype=np.uint8)
+    eroded = cv2.erode(
+        mask_bool.astype(np.uint8),
+        kernel,
+        borderType=cv2.BORDER_CONSTANT,
+        borderValue=0,
+    )
+    return (eroded > 0), margin
+
+
+def compute_searchable_mask(
+    valid_mask_left: np.ndarray,
+    valid_mask_right: np.ndarray,
+    min_disparity: int,
+    num_disparities: int,
+) -> np.ndarray:
+    """Identifica pixels esquerdos efetivamente pesquisáveis na faixa SGBM.
+
+    Um pixel ``(y, x_l)`` é pesquisável se ``valid_mask_left[y, x_l]`` for True e
+    existir ao menos uma disparidade inteira ``d`` em
+    ``[min_disparity, min_disparity + num_disparities - 1]`` tal que
+    ``0 <= x_l - d < W`` e ``valid_mask_right[y, x_l - d]`` seja True.
+    Suporta disparidades positivas, nulas e negativas e nunca usa interseção
+    ``left & right`` na mesma coordenada ``(x, y)`` como restrição.
+    """
+    ml = valid_mask_left.astype(bool)
+    mr = valid_mask_right.astype(bool)
+    if ml.shape != mr.shape:
+        raise DisparityError(
+            f"Máscaras esquerda {ml.shape} e direita {mr.shape} têm dimensões distintas."
+        )
+
+    h, w = ml.shape
+    min_d = int(min_disparity)
+    max_d_inc = min_d + int(num_disparities) - 1
+
+    # Soma acumulada por linha para consultar existência de True em [xr_lo, xr_hi) em O(H*W)
+    cs = np.concatenate(
+        [np.zeros((h, 1), dtype=np.int32), np.cumsum(mr.astype(np.int32), axis=1)],
+        axis=1,
+    )
+    xs = np.arange(w, dtype=np.int32)
+    xr_lo = np.clip(xs - max_d_inc, 0, w)
+    xr_hi = np.clip(xs - min_d + 1, 0, w)
+
+    non_empty_interval = (xr_hi > xr_lo)[None, :]
+    has_right_candidate = non_empty_interval & ((cs[:, xr_hi] - cs[:, xr_lo]) > 0)
+    return ml & has_right_candidate
 
 
 # ============================================================================
@@ -252,54 +388,111 @@ def estimate_disparity_range(
     A relação exata no sistema retificado é:
         ``d(Z) = (f_rect * B_rect / Z) + (c_x1 - c_x2)``
     onde ``c_x1 - c_x2 = 0`` quando ``CALIB_ZERO_DISPARITY`` está ativo, e pode
-    assumir valores expressivos (ex.: ``-516,7 px``) quando os centros principais
-    não são igualados.
+    assumir valores expressivos (incluindo disparidades negativas) quando os
+    centros principais não coincidem.
 
-    Args:
-        maps: Mapas e matrizes produzidos por ``StereoRectifier``.
-        min_depth_m: Profundidade mínima esperada do objeto (metros).
-        max_depth_m: Profundidade máxima esperada do cenário (metros).
-        max_num_disparities: Teto múltiplo de 16 para evitar buscas excessivas.
-
-    Returns:
-        DisparityRangeEstimate: Faixa alinhada a múltiplos de 16 e profundidades efetivas.
+    Os limites discretos da busca do StereoSGBM são:
+        - Inclusivo inferior: ``min_disparity``
+        - Inclusivo superior: ``max_disparity_inclusive = min_disparity + num_disparities - 1``
+        - Exclusivo superior: ``max_disparity_exclusive = min_disparity + num_disparities``
     """
-    if min_depth_m <= 0 or max_depth_m <= min_depth_m:
+    if not (np.isfinite(min_depth_m) and np.isfinite(max_depth_m)):
+        raise DisparityConfigError(
+            f"Limites de profundidade devem ser finitos: min_depth_m={min_depth_m!r}, max_depth_m={max_depth_m!r}."
+        )
+    if float(min_depth_m) <= 0.0 or float(max_depth_m) <= float(min_depth_m):
         raise DisparityConfigError(
             f"Limites de profundidade inválidos para estimativa de disparidade: "
             f"min_depth_m={min_depth_m}, max_depth_m={max_depth_m}."
         )
-    if max_num_disparities < 16 or max_num_disparities % 16 != 0:
+    if not _is_strict_int(max_num_disparities) or int(max_num_disparities) < 16 or int(max_num_disparities) % 16 != 0:
         raise DisparityConfigError(
-            f"max_num_disparities ({max_num_disparities}) deve ser >= 16 e múltiplo de 16."
+            f"max_num_disparities ({max_num_disparities!r}) deve ser inteiro >= 16 e múltiplo de 16."
         )
 
     f = float(maps.focal_length_px)
     B = float(maps.baseline_rect_m)
     dcx = float(maps.principal_point_delta_x)
-    if f <= 0 or B <= 0:
+    if not (np.isfinite(f) and np.isfinite(B) and np.isfinite(dcx)) or f <= 0.0 or B <= 0.0:
         raise DisparityError(
-            f"Geometria retificada inválida para estimativa de disparidade: f={f}, B={B}."
+            f"Geometria retificada inválida ou não finita para estimativa de disparidade: "
+            f"f={f!r}, B={B!r}, dcx={dcx!r}."
         )
+
+    image_width = int(maps.image_size[0])
+    if image_width <= 16:
+        raise DisparityError(f"Largura da imagem ({image_width} px) insuficiente para StereoSGBM.")
 
     raw_d_min = (f * B / float(max_depth_m)) + dcx
     raw_d_max = (f * B / float(min_depth_m)) + dcx
+    if not (np.isfinite(raw_d_min) and np.isfinite(raw_d_max)):
+        raise DisparityError("Disparidades estimadas resultaram em valores não finitos.")
 
     min_disp = int(np.floor(raw_d_min / 16.0) * 16)
-    needed_span = int(np.ceil((raw_d_max - float(min_disp)) / 16.0) * 16)
-    needed_span = max(16, needed_span)
+    d_max_needed_int = int(np.ceil(raw_d_max))
+    # Como a faixa do OpenCV é [min_disp, min_disp + num_disp - 1], para cobrir d_max_needed_int
+    # são necessários pelo menos (d_max_needed_int - min_disp + 1) níveis discretos.
+    requested_num_disp = max(
+        16,
+        int(np.ceil(((d_max_needed_int - min_disp) + 1) / 16.0) * 16),
+    )
+
+    if min_disp < INT16_MIN_DISPARITY:
+        raise DisparityConfigError(
+            f"Disparidade mínima estimada ({min_disp} px) viola o limite inferior int16 ×16 ({INT16_MIN_DISPARITY} px)."
+        )
+    if min_disp > (image_width - 1):
+        raise DisparityConfigError(
+            f"Disparidade mínima estimada ({min_disp} px) excede a largura da imagem ({image_width} px)."
+        )
+
+    max_by_width = ((image_width - 1) // 16) * 16
+    max_by_int16 = ((INT16_MAX_DISPARITY - min_disp + 1) // 16) * 16
+    max_allowed = min(int(max_num_disparities), max_by_width, max_by_int16)
+    if max_allowed < 16:
+        raise DisparityConfigError(
+            f"Não há margem para alocar ao menos 16 disparidades válidas "
+            f"(min_disp={min_disp}, largura={image_width}, teto={max_num_disparities})."
+        )
 
     clipped = False
-    if needed_span > int(max_num_disparities):
-        num_disp = int(max_num_disparities)
+    clip_reasons = []
+    if requested_num_disp > max_allowed:
+        num_disp = max_allowed
         clipped = True
+        if int(max_num_disparities) <= max_by_width and int(max_num_disparities) <= max_by_int16:
+            clip_reasons.append(f"teto configurado max_num_disparities={max_num_disparities}")
+        if max_by_width < requested_num_disp:
+            clip_reasons.append(f"largura da imagem ({image_width} px -> máx {max_by_width})")
+        if max_by_int16 < requested_num_disp:
+            clip_reasons.append(f"limite int16 ×16 (máx {max_by_int16})")
     else:
-        num_disp = needed_span
+        num_disp = requested_num_disp
 
-    d_eff_near = float(min_disp + num_disp - 1) - dcx
+    max_disp_inclusive = min_disp + num_disp - 1
+    max_disp_exclusive = min_disp + num_disp
+
+    if min_disp > (image_width - 1) or max_disp_inclusive < -(image_width - 1):
+        raise DisparityConfigError(
+            f"Faixa estimada [{min_disp}, {max_disp_inclusive}] não intersecta o intervalo "
+            f"geométrico da imagem ([{-(image_width - 1)}, {image_width - 1}])."
+        )
+
+    d_eff_near = float(max_disp_inclusive) - dcx
     d_eff_far = float(min_disp) - dcx
     effective_z_min = float(f * B / d_eff_near) if d_eff_near > 1e-6 else None
     effective_z_max = float(f * B / d_eff_far) if d_eff_far > 1e-6 else None
+
+    clipping_warning: Optional[str] = None
+    if clipped:
+        eff_z_min_str = f"{effective_z_min:.3f} m" if effective_z_min is not None else "indefinida"
+        eff_z_max_str = f"{effective_z_max:.3f} m" if effective_z_max is not None else "∞ (inclui d<=dcx)"
+        clipping_warning = (
+            f"Faixa de disparidade restringida de numDisparities={requested_num_disp} para {num_disp} "
+            f"({'; '.join(clip_reasons)}). Intervalo efetivo da busca: [{min_disp}, {max_disp_inclusive}] px "
+            f"(Z efetivo entre {eff_z_min_str} e {eff_z_max_str}, frente ao solicitado [{min_depth_m:.2f} m, {max_depth_m:.2f} m])."
+        )
+        logger.warning(clipping_warning)
 
     return DisparityRangeEstimate(
         min_depth_m=float(min_depth_m),
@@ -311,9 +504,13 @@ def estimate_disparity_range(
         raw_d_max_px=float(raw_d_max),
         min_disparity=min_disp,
         num_disparities=num_disp,
+        max_disparity_inclusive=max_disp_inclusive,
+        max_disparity_exclusive=max_disp_exclusive,
+        requested_num_disparities=requested_num_disp,
         effective_z_min_m=effective_z_min,
         effective_z_max_m=effective_z_max,
         clipped_to_max_range=clipped,
+        clipping_warning=clipping_warning,
     )
 
 
@@ -501,15 +698,17 @@ def compute_disparity(
 
     Preserva o mapa bruto ``int16`` (escala ×16) em ``raw_disparity_int16`` e gera
     ``disparity_px`` em ``float32`` com ``np.nan`` nas regiões inválidas ou sem
-    correspondência confiável.
+    correspondência confiável. Nunca usa ``valid_mask_left & valid_mask_right`` na
+    mesma coordenada para restringir disparidades não nulas, validando sim a
+    coordenada correspondente ``x_right = x_left - d`` na imagem direita.
     """
     cfg = config if config is not None else SGBMConfig()
     left_in, right_in, channels = _prepare_sgbm_inputs(
         left_rectified, right_rectified, cfg.use_grayscale
     )
-    cfg.validate(channels=channels)
-
     h, w = left_in.shape[:2]
+    cfg.validate(channels=channels, image_width=w)
+
     if valid_mask_left is not None and valid_mask_left.shape != (h, w):
         raise DisparityError(
             f"valid_mask_left tem shape {valid_mask_left.shape}, esperado {(h, w)}."
@@ -518,6 +717,26 @@ def compute_disparity(
         raise DisparityError(
             f"valid_mask_right tem shape {valid_mask_right.shape}, esperado {(h, w)}."
         )
+
+    eff_mask_left: Optional[np.ndarray] = None
+    eff_mask_right: Optional[np.ndarray] = None
+    border_margin_px = 0
+
+    if valid_mask_left is not None:
+        if cfg.use_conservative_masks:
+            eff_mask_left, border_margin_px = erode_valid_mask_for_sgbm(
+                valid_mask_left, block_size=int(cfg.block_size), include_prefilter_margin=True
+            )
+        else:
+            eff_mask_left = valid_mask_left.astype(bool).copy()
+
+    if valid_mask_right is not None:
+        if cfg.use_conservative_masks:
+            eff_mask_right, border_margin_px = erode_valid_mask_for_sgbm(
+                valid_mask_right, block_size=int(cfg.block_size), include_prefilter_margin=True
+            )
+        else:
+            eff_mask_right = valid_mask_right.astype(bool).copy()
 
     p1_val, p2_val = cfg.resolve_penalties(channels)
     mode_val, mode_name = cfg.resolve_mode()
@@ -547,21 +766,24 @@ def compute_disparity(
     disp_float = raw_disp16.astype(np.float32) / 16.0
 
     valid_mask = sgbm_valid_mask.copy()
-    if valid_mask_left is not None:
-        valid_mask &= valid_mask_left.astype(bool)
+    if eff_mask_left is not None:
+        valid_mask &= eff_mask_left
 
-    # Rejeita correspondências cuja projeção x_r = round(x_l - d) caia fora da imagem
-    # ou dentro da borda preta inválida da imagem direita retificada
-    xs = np.arange(w, dtype=np.int32)[None, :]
+    # Rejeita correspondências cuja projeção subpixel x_r = x_l - d caia fora da imagem
+    # ou encoste na região inválida da imagem direita retificada
+    xs = np.arange(w, dtype=np.float32)[None, :]
     disp_safe = np.where(valid_mask, disp_float, 0.0)
-    xr = np.rint(xs.astype(np.float32) - disp_safe).astype(np.int32)
-    xr_in_bounds = (xr >= 0) & (xr < w)
+    xr_f = xs - disp_safe
+    xr_floor = np.floor(xr_f).astype(np.int32)
+    xr_ceil = np.ceil(xr_f).astype(np.int32)
+    xr_in_bounds = (xr_floor >= 0) & (xr_ceil < w)
     valid_mask &= xr_in_bounds
 
-    if valid_mask_right is not None:
+    if eff_mask_right is not None:
         ys = np.arange(h, dtype=np.int32)[:, None]
-        xr_clipped = np.clip(xr, 0, w - 1)
-        valid_mask &= valid_mask_right.astype(bool)[ys, xr_clipped]
+        xr_fl_clip = np.clip(xr_floor, 0, w - 1)
+        xr_ce_clip = np.clip(xr_ceil, 0, w - 1)
+        valid_mask &= eff_mask_right[ys, xr_fl_clip] & eff_mask_right[ys, xr_ce_clip]
 
     lrc_result: Optional[LRCValidationResult] = None
     lrc_time_ms = 0.0
@@ -575,7 +797,7 @@ def compute_disparity(
             base_valid_mask=valid_mask,
             min_disparity=int(cfg.min_disparity),
             max_diff_px=float(cfg.lrc_max_diff_px),
-            valid_mask_right=valid_mask_right,
+            valid_mask_right=eff_mask_right,
         )
         lrc_time_ms = (time.perf_counter() - t_lrc0) * 1000.0
         if cfg.apply_lrc_filter:
@@ -587,6 +809,23 @@ def compute_disparity(
         valid_mask,
         reference_mask=valid_mask_left,
     )
+
+    searchable_mask_left: Optional[np.ndarray] = None
+    searchable_area_pct: Optional[float] = None
+    stats_searchable: Optional[DisparityStats] = None
+    if eff_mask_left is not None and eff_mask_right is not None:
+        searchable_mask_left = compute_searchable_mask(
+            eff_mask_left,
+            eff_mask_right,
+            min_disparity=int(cfg.min_disparity),
+            num_disparities=int(cfg.num_disparities),
+        )
+        searchable_area_pct = 100.0 * float(np.count_nonzero(searchable_mask_left)) / float(max(1, h * w))
+        stats_searchable = compute_disparity_stats(
+            disparity_px,
+            valid_mask,
+            reference_mask=searchable_mask_left,
+        )
 
     return DisparityResult(
         raw_disparity_int16=raw_disp16,
@@ -601,6 +840,12 @@ def compute_disparity(
         stats_full=stats_full,
         compute_time_ms=compute_time_ms,
         lrc_time_ms=lrc_time_ms,
+        effective_mask_left=eff_mask_left,
+        effective_mask_right=eff_mask_right,
+        searchable_mask_left=searchable_mask_left,
+        searchable_area_pct=searchable_area_pct,
+        border_margin_px=border_margin_px,
+        stats_searchable=stats_searchable,
     )
 
 
@@ -624,7 +869,6 @@ def _build_colorbar_panel(
     panel_w = 138
     panel = np.full((height, panel_w, 3), (15, 23, 42), dtype=np.uint8)
 
-    # Título
     cv2.putText(
         panel,
         title,
@@ -648,7 +892,6 @@ def _build_colorbar_panel(
     panel[bar_top:bar_bottom, bar_x1:bar_x2] = grad_color
     cv2.rectangle(panel, (bar_x1, bar_top), (bar_x2, bar_bottom), (148, 163, 184), 1)
 
-    # 5 marcações numéricas de vmax (topo) até vmin (base)
     for frac in (0.0, 0.25, 0.5, 0.75, 1.0):
         y_tick = int(round(bar_top + frac * (bar_h - 1)))
         val = vmax - frac * (vmax - vmin)
@@ -664,7 +907,6 @@ def _build_colorbar_panel(
             cv2.LINE_AA,
         )
 
-    # Legenda explícita de pixels inválidos
     inv_y = height - 28
     cv2.rectangle(panel, (16, inv_y), (32, inv_y + 14), (18, 24, 38), -1)
     cv2.rectangle(panel, (16, inv_y), (32, inv_y + 14), (100, 116, 139), 1)

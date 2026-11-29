@@ -158,6 +158,7 @@ class DepthResult:
     formula_metadata: DepthFormulaMetadata
     stats_full: DepthStats
     compute_time_ms: float
+    stats_searchable: Optional[DepthStats] = None
 
 
 # ============================================================================
@@ -343,6 +344,15 @@ def estimate_depth(
         reference_mask=maps.valid_mask_left,
     )
 
+    stats_searchable: Optional[DepthStats] = None
+    if disparity_result.searchable_mask_left is not None:
+        stats_searchable = compute_depth_stats(
+            depth_z_m=depth_z_m,
+            valid_mask=physical_ok,
+            euclidean_distance_m=euclidean_distance_m,
+            reference_mask=disparity_result.searchable_mask_left,
+        )
+
     return DepthResult(
         depth_z_m=depth_z_m,
         euclidean_distance_m=euclidean_distance_m,
@@ -354,6 +364,7 @@ def estimate_depth(
         formula_metadata=formula_meta,
         stats_full=stats_full,
         compute_time_ms=compute_time_ms,
+        stats_searchable=stats_searchable,
     )
 
 
