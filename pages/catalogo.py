@@ -59,9 +59,9 @@ def render_catalog_page() -> None:
         short_name = p.name.replace("Caixa de Encomenda ", "Caixa ")
 
         with cols[idx % 4]:
-            card_html = f"""<div class="pm-card" style="display: flex; flex-direction: column; justify-content: space-between; height: 100%; min-height: 420px; box-sizing: border-box; overflow: visible;">
+            card_html = f"""<div class="pm-card" style="display: flex; flex-direction: column; justify-content: space-between; height: 100%; min-height: 300px; box-sizing: border-box; overflow: visible;">
 <div>
-<div style="text-align: center; padding: 0.5rem 0 0.75rem 0; border-bottom: 1px solid {COLOR_BORDER};">
+<div style="text-align: center; padding: 0.35rem 0 0.55rem 0; border-bottom: 1px solid {COLOR_BORDER};">
 {svg_box}
 <div style="font-weight: 700; font-size: 1.05rem; color: {COLOR_TEXT_MAIN}; margin-top: 6px;">
 {html.escape(short_name)}
@@ -72,7 +72,7 @@ def render_catalog_page() -> None:
 <div style="font-size: 0.72rem; color: {COLOR_TEXT_MUTED};">preço unitário de referência</div>
 </div>
 
-<div style="padding: 0.85rem 0 0.5rem 0; font-size: 0.8rem; line-height: 1.5;">
+<div style="padding: 0.65rem 0 0.45rem 0; font-size: 0.8rem; line-height: 1.45;">
 <div style="display: flex; justify-content: space-between; margin-bottom: 5px;">
 <span style="color: {COLOR_TEXT_MUTED};">Dim. Externas:</span>
 <span style="font-weight: 600; color: {COLOR_TEXT_MAIN};">{format_ptbr_num(p.length)}×{format_ptbr_num(p.width)}×{format_ptbr_num(p.height)} cm</span>
@@ -92,13 +92,11 @@ def render_catalog_page() -> None:
 </div>
 </div>
 
-<div style="border-top: 1px solid {COLOR_BORDER}; padding-top: 0.65rem; font-size: 0.74rem; color: {COLOR_TEXT_MUTED}; line-height: 1.4; word-break: break-word;">
+<div style="border-top: 1px solid {COLOR_BORDER}; padding-top: 0.55rem; font-size: 0.74rem; color: {COLOR_TEXT_MUTED}; line-height: 1.38; word-break: break-word;">
 {html.escape(p.description)}
 </div>
 </div>"""
             render_html(card_html)
-
-    st.markdown("<div style='margin-top: 1.5rem;'></div>", unsafe_allow_html=True)
 
     # ------------------------------------------------------------------------
     # Tabela Técnica Comparativa (Expansível)
@@ -136,7 +134,6 @@ def render_catalog_page() -> None:
     # ------------------------------------------------------------------------
     # Informações Metodológicas e Fontes Oficiais
     # ------------------------------------------------------------------------
-    st.markdown("<div style='margin-top: 1rem;'></div>", unsafe_allow_html=True)
     st.markdown("### Referências e Metodologia")
     with st.container(border=True):
         render_html(f"""

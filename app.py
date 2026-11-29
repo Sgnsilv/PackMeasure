@@ -4,17 +4,13 @@ from __future__ import annotations
 
 import streamlit as st
 
-from src.packaging import (
-    DEFAULT_MARGIN_PER_FACE,
-    DEFAULT_MIN_OCCUPANCY_THRESHOLD,
-    DEFAULT_WALL_THICKNESS,
-)
+from src.session import ensure_app_session_state
 from src.ui_components import inject_global_styles
 
 # Configuração global de página
 st.set_page_config(
     page_title="PackMeasure",
-    page_icon="📦",
+    page_icon=":material/deployed_code:",
     layout="wide",
     initial_sidebar_state="expanded",
 )
@@ -22,29 +18,8 @@ st.set_page_config(
 # Injeção dos estilos CSS padronizados do tema
 inject_global_styles()
 
-# Inicialização de estado compartilhado (session_state)
-if "stereo_camera" not in st.session_state:
-    st.session_state["stereo_camera"] = None
-if "camera_streaming" not in st.session_state:
-    st.session_state["camera_streaming"] = False
-if "left_camera_index" not in st.session_state:
-    st.session_state["left_camera_index"] = "0"
-if "right_camera_index" not in st.session_state:
-    st.session_state["right_camera_index"] = "2"
-if "resolution_label" not in st.session_state:
-    st.session_state["resolution_label"] = "1280 × 720 (HD)"
-if "margin_per_face" not in st.session_state:
-    st.session_state["margin_per_face"] = DEFAULT_MARGIN_PER_FACE
-if "wall_thickness" not in st.session_state:
-    st.session_state["wall_thickness"] = DEFAULT_WALL_THICKNESS
-if "min_occupancy_threshold" not in st.session_state:
-    st.session_state["min_occupancy_threshold"] = DEFAULT_MIN_OCCUPANCY_THRESHOLD
-if "captured_pair" not in st.session_state:
-    st.session_state["captured_pair"] = None
-if "last_live_pair" not in st.session_state:
-    st.session_state["last_live_pair"] = None
-if "camera_error" not in st.session_state:
-    st.session_state["camera_error"] = None
+# Inicialização idempotente do estado compartilhado e sessão física
+ensure_app_session_state()
 
 # Configuração de navegação multipage com ícones minimalistas Material Symbols
 pages = [

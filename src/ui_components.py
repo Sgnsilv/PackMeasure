@@ -7,6 +7,7 @@ componentes de hardware e tabelas para a interface Streamlit.
 from __future__ import annotations
 
 import html
+import re
 import textwrap
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -127,6 +128,36 @@ def format_liters(val_liters: Optional[float]) -> str:
     return f"{format_ptbr_num(val_liters, 2)} L"
 
 
+def sanitize_user_facing_text(text: str) -> str:
+    """Remove referências internas de gerenciamento (Issues) em mensagens voltadas ao usuário."""
+    if not text:
+        return ""
+    cleaned = str(text)
+    replacements = (
+        ("(pendência exclusiva da Issue #8)", "(pendente de validação experimental)"),
+        ("que ocorrerá exclusivamente na Issue #8", "que depende de validação experimental"),
+        ("a validação física definitiva ocorrerá na Issue #8", "a validação física definitiva depende de validação experimental"),
+        ("precisão física definitiva pendente da Issue #8", "precisão física definitiva pendente de validação experimental"),
+        ("validação experimental na Issue #8", "validação experimental"),
+        ("validação física (Issue #8)", "validação experimental"),
+        ("PackMeasure (Issue #8)", "PackMeasure (pendente de validação experimental)"),
+        (" (Issues #2 a #5)", ""),
+        ("(Issues #2 a #5)", ""),
+        (" (Issue #8)", ""),
+        ("(Issue #8)", ""),
+        (" (Issue #4)", ""),
+        ("(Issue #4)", ""),
+        ("na Issue #8", "na validação experimental"),
+        ("da Issue #8", "da validação experimental"),
+        ("Issue #4", "reconstrução 3D"),
+        ("Issue #8", "validação experimental"),
+    )
+    for src, dst in replacements:
+        cleaned = cleaned.replace(src, dst)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
+    return cleaned
+
+
 # ============================================================================
 # Estilos CSS Globais
 # ============================================================================
@@ -157,15 +188,15 @@ def inject_global_styles() -> None:
         font-size: 1.25rem !important;
         font-weight: 600 !important;
         letter-spacing: -0.01em !important;
-        margin-top: 1.25rem !important;
-        margin-bottom: 0.5rem !important;
+        margin-top: 0.9rem !important;
+        margin-bottom: 0.4rem !important;
         color: {COLOR_TEXT_MAIN} !important;
     }}
     h3 {{
         font-size: 1.05rem !important;
         font-weight: 600 !important;
-        margin-top: 1rem !important;
-        margin-bottom: 0.35rem !important;
+        margin-top: 0.65rem !important;
+        margin-bottom: 0.25rem !important;
         color: {COLOR_TEXT_MAIN} !important;
     }}
     /* Cards com estética de instrumentação */
@@ -173,16 +204,16 @@ def inject_global_styles() -> None:
         background: {COLOR_BG_CARD};
         border: 1px solid {COLOR_BORDER};
         border-radius: 8px;
-        padding: 1.15rem;
-        margin-bottom: 1rem;
+        padding: 1.05rem 1.15rem;
+        margin-bottom: 0.75rem;
         box-sizing: border-box;
     }}
     .pm-card-subtle {{
         background: {COLOR_BG_SURFACE};
         border: 1px solid {COLOR_BORDER};
         border-radius: 6px;
-        padding: 0.85rem 1rem;
-        margin-bottom: 0.85rem;
+        padding: 0.75rem 0.95rem;
+        margin-bottom: 0.65rem;
         box-sizing: border-box;
     }}
     /* Métrica técnica destacada */
@@ -190,9 +221,13 @@ def inject_global_styles() -> None:
         background: {COLOR_BG_CARD};
         border: 1px solid {COLOR_BORDER};
         border-radius: 8px;
-        padding: 0.9rem 1rem;
+        padding: 0.85rem 1rem;
         text-align: left;
         box-sizing: border-box;
+        overflow: hidden;
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
     }}
     .pm-metric-label {{
         font-size: 0.78rem;
@@ -206,12 +241,38 @@ def inject_global_styles() -> None:
         font-size: 1.55rem;
         font-weight: 700;
         color: {COLOR_TEXT_MAIN};
-        line-height: 1.1;
+        line-height: 1.15;
+        overflow-wrap: anywhere;
+        word-break: break-word;
     }}
     .pm-metric-sub {{
         font-size: 0.75rem;
         color: {COLOR_TEXT_MUTED};
         margin-top: 0.25rem;
+    }}
+    /* Cabeçalho compacto de viewport de câmera (altura fixa para alinhamento vertical) */
+    .pm-cam-header {{
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 8px;
+        height: 24px;
+        line-height: 24px;
+        font-size: 0.8rem;
+        margin-bottom: 4px;
+        overflow: hidden;
+        white-space: nowrap;
+    }}
+    .pm-cam-header-title {{
+        font-weight: 600;
+        flex-shrink: 0;
+    }}
+    .pm-cam-header-badge {{
+        font-weight: 600;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        text-align: right;
     }}
     /* Barra horizontal de ocupação volumétrica */
     .pm-progress-bg {{
@@ -391,6 +452,47 @@ def get_chessboard_svg(width: int = 180, height: int = 126) -> str:
 </svg>"""
 
 
+def render_chessboard_html(
+    cols_corners: int = 9,
+    rows_corners: int = 6,
+    width: int = 180,
+    height: int = 126,
+) -> str:
+    """Gera ilustração visual do tabuleiro em HTML/CSS puro compatível com st.html (DOMPurify)."""
+    sq_cols = max(2, int(cols_corners) + 1)
+    sq_rows = max(2, int(rows_corners) + 1)
+
+    cells: List[str] = []
+    for r in range(sq_rows):
+        for c in range(sq_cols):
+            bg = "#E2E8F0" if (r + c) % 2 == 0 else "#1E293B"
+            cells.append(f'<div style="background:{bg};width:100%;height:100%;"></div>')
+
+    corners: List[str] = []
+    for r in range(1, sq_rows):
+        top_pct = (float(r) / float(sq_rows)) * 100.0
+        for c in range(1, sq_cols):
+            left_pct = (float(c) / float(sq_cols)) * 100.0
+            corners.append(
+                f'<span style="position:absolute;left:{left_pct:.2f}%;top:{top_pct:.2f}%;'
+                f'width:5px;height:5px;margin-left:-2.5px;margin-top:-2.5px;'
+                f'border-radius:50%;background:{COLOR_PRIMARY};'
+                f'box-shadow:0 0 0 1px rgba(15,23,42,0.55);pointer-events:none;"></span>'
+            )
+
+    return (
+        f'<div style="position:relative;display:inline-grid;'
+        f'grid-template-columns:repeat({sq_cols}, 1fr);'
+        f'grid-template-rows:repeat({sq_rows}, 1fr);'
+        f'width:{int(width)}px;height:{int(height)}px;'
+        f'border:1px solid {COLOR_BORDER};border-radius:4px;overflow:hidden;'
+        f'box-sizing:border-box;background:#0F172A;">'
+        + "".join(cells)
+        + "".join(corners)
+        + "</div>"
+    )
+
+
 def get_tech_placeholder_svg(kind: str = "camera") -> str:
     """Retorna ícones SVG específicos para cada etapa do pipeline técnico."""
     if kind == "rectified":
@@ -442,12 +544,46 @@ def render_header(title: str, subtitle: str) -> None:
     """)
 
 
-def render_metric_card(label: str, value: str, subtext: str = "") -> str:
-    """Retorna HTML estilizado de card métrico."""
+def render_metric_card(
+    label: str,
+    value: str,
+    subtext: str = "",
+    *,
+    accent_color: Optional[str] = None,
+    value_color: Optional[str] = None,
+    min_height: Optional[str] = None,
+    compact_value: bool = False,
+    mono_value: bool = False,
+    value_title: Optional[str] = None,
+) -> str:
+    """Retorna HTML estilizado de card métrico com suporte a altura uniforme e overflow seguro."""
+    box_styles: List[str] = []
+    if min_height:
+        box_styles.append(f"min-height:{min_height}")
+    if accent_color:
+        box_styles.append(f"border-left:3px solid {accent_color}")
+    box_style_attr = f' style="{"; ".join(box_styles)};"' if box_styles else ""
+
+    val_styles: List[str] = []
+    if compact_value:
+        val_styles.append("font-size:1.02rem")
+        val_styles.append("line-height:1.25")
+    elif len(str(value)) >= 16:
+        val_styles.append("font-size:1.15rem")
+        val_styles.append("line-height:1.2")
+    if mono_value:
+        val_styles.append("font-family:monospace")
+    if value_color:
+        val_styles.append(f"color:{value_color}")
+    val_style_attr = f' style="{"; ".join(val_styles)};"' if val_styles else ""
+    title_attr = f' title="{html.escape(value_title or value)}"'
+
     sub_html = f'<div class="pm-metric-sub">{html.escape(subtext)}</div>' if subtext else ""
-    return f"""<div class="pm-metric-box">
+    return f"""<div class="pm-metric-box"{box_style_attr}>
+<div>
 <div class="pm-metric-label">{html.escape(label)}</div>
-<div class="pm-metric-val">{html.escape(value)}</div>
+<div class="pm-metric-val"{val_style_attr}{title_attr}>{html.escape(value)}</div>
+</div>
 {sub_html}
 </div>"""
 
@@ -459,6 +595,71 @@ def render_status_badge(status: PackageStatus) -> str:
         f'<span class="pm-badge" style="background:{cfg["bg"]}; border:1px solid {cfg["border"]}; color:{cfg["text"]};">'
         f'<span style="width:7px; height:7px; border-radius:50%; background:{cfg["dot"]};"></span>'
         f'{cfg["label"]}</span>'
+    )
+
+
+def render_step_ribbon(steps: List[Dict[str, str]]) -> str:
+    """Renderiza faixa horizontal de etapas operacionais com cores semânticas."""
+    tone_colors = {
+        "done": "#10B981",
+        "active": "#14B8A6",
+        "warning": "#F59E0B",
+        "blocked": "#EF4444",
+        "pending": "#64748B",
+    }
+    cards = []
+    for stp in steps:
+        tone = stp.get("tone", "pending")
+        color = tone_colors.get(tone, "#64748B")
+        title_color = COLOR_TEXT_MAIN if tone != "pending" else "#94A3B8"
+        cards.append(
+            f'<div style="flex:1; min-width:135px; background:{COLOR_BG_CARD}; border:1px solid {COLOR_BORDER}; '
+            f'border-top:3px solid {color}; border-radius:6px; padding:8px 12px;">'
+            f'<div style="font-size:0.7rem; font-weight:700; color:{color}; text-transform:uppercase; letter-spacing:0.04em;">'
+            f'{html.escape(stp.get("step", ""))}</div>'
+            f'<div style="font-size:0.84rem; font-weight:600; color:{title_color}; margin-top:2px;">'
+            f'{html.escape(stp.get("title", ""))}</div>'
+            f'<div style="font-size:0.72rem; color:{COLOR_TEXT_MUTED}; margin-top:2px;">'
+            f'{html.escape(stp.get("subtitle", ""))}</div>'
+            f"</div>"
+        )
+    return (
+        '<div style="display:flex; gap:8px; margin-bottom:1.1rem; overflow-x:auto; flex-wrap:wrap;">'
+        + "".join(cards)
+        + "</div>"
+    )
+
+
+def render_semantic_banner(
+    title: str,
+    body: str,
+    level: str = "info",
+    items: Optional[List[str]] = None,
+    footer: Optional[str] = None,
+) -> str:
+    """Renderiza banner padronizado com borda esquerda semântica (sem emojis)."""
+    palette = {
+        "teal": ("#14B8A6", "#F1F5F9", "#CBD5E1"),
+        "success": ("#10B981", "#34D399", "#CBD5E1"),
+        "warning": ("#F59E0B", "#FBBF24", "#FDE68A"),
+        "error": ("#EF4444", "#F87171", "#FCA5A5"),
+        "info": ("#38BDF8", "#F1F5F9", "#CBD5E1"),
+    }
+    border, title_col, item_col = palette.get(level, palette["info"])
+    items_html = ""
+    if items:
+        li = "".join(f"<li>{html.escape(it)}</li>" for it in items)
+        items_html = f'<ul style="margin:0.45rem 0 0 1.2rem; color:{item_col}; font-size:0.82rem;">{li}</ul>'
+    footer_html = (
+        f'<div style="color:{COLOR_TEXT_MUTED}; font-size:0.76rem; margin-top:0.45rem;">{html.escape(footer)}</div>'
+        if footer
+        else ""
+    )
+    return (
+        f'<div class="pm-card" style="border-left:4px solid {border}; margin-bottom:0.9rem;">'
+        f'<div style="font-weight:700; color:{title_col}; font-size:0.95rem;">{html.escape(title)}</div>'
+        f'<div style="color:#CBD5E1; font-size:0.82rem; margin-top:0.25rem; line-height:1.45;">{html.escape(body)}</div>'
+        f"{items_html}{footer_html}</div>"
     )
 
 
@@ -481,6 +682,13 @@ def render_camera_viewport_placeholder(label: str, subtext: str = "Dispositivo i
 
 def render_sidebar_hardware_and_params(show_advanced: bool = True) -> None:
     """Renderiza a barra lateral unificada para controle das câmeras e parâmetros."""
+    from src.session import (
+        ensure_app_session_state,
+        get_calibration_classification_label,
+    )
+
+    session = ensure_app_session_state()
+
     with st.sidebar:
         # Identidade PackMeasure no topo
         render_html(f"""
@@ -519,13 +727,24 @@ def render_sidebar_hardware_and_params(show_advanced: bool = True) -> None:
             "640 × 480 (VGA)",
             "1920 × 1080 (FHD)",
         ]
+        cur_res_label = st.session_state.get("resolution_label", resolutions[0])
+        res_idx = resolutions.index(cur_res_label) if cur_res_label in resolutions else 0
         chosen_res = st.selectbox(
             "Resolução de captura:",
             options=resolutions,
-            index=0,
+            index=res_idx,
             key="sb_res_select",
         )
         st.session_state["resolution_label"] = chosen_res
+
+        from pages.medir_objeto import get_resolution_dimensions
+
+        sel_w, sel_h = get_resolution_dimensions(chosen_res)
+        prev_res = session.resolution
+        cam_actions = session.update_camera_configuration(left_val, right_val, (sel_w, sel_h))
+        if (sel_w, sel_h) != prev_res:
+            st.session_state["active_pipeline_run"] = None
+            st.session_state["session_notice"] = " ".join(cam_actions)
 
         cam_active = (
             st.session_state.get("stereo_camera") is not None
@@ -535,9 +754,9 @@ def render_sidebar_hardware_and_params(show_advanced: bool = True) -> None:
         col_btn_start, col_btn_stop = st.columns(2)
         with col_btn_start:
             if st.button("Conectar", width="stretch", type="primary", disabled=cam_active):
-                from pages.medir_objeto import get_resolution_dimensions, start_cameras
-                w, h = get_resolution_dimensions(chosen_res)
-                ok, msg = start_cameras(left_val, right_val, w, h)
+                from pages.medir_objeto import start_cameras
+
+                ok, msg = start_cameras(left_val, right_val, sel_w, sel_h)
                 if ok:
                     st.rerun()
                 else:
@@ -547,6 +766,7 @@ def render_sidebar_hardware_and_params(show_advanced: bool = True) -> None:
         with col_btn_stop:
             if st.button("Desconectar", width="stretch", disabled=not cam_active):
                 from pages.medir_objeto import stop_cameras
+
                 stop_cameras()
                 st.rerun()
 
@@ -555,15 +775,41 @@ def render_sidebar_hardware_and_params(show_advanced: bool = True) -> None:
         txt_left = "Conectada" if cam_active else "Desconectada"
         txt_right = "Conectada" if cam_active else "Desconectada"
 
-        calib_available = False
-        if "calibration_result" in st.session_state and st.session_state["calibration_result"] is not None:
-            calib_available = True
-        elif Path("data/calibration/stereo_calibration.npz").exists():
-            calib_available = True
+        calib_available = session.calibration_fingerprint is not None and not session.requires_recalibration
+        res_match = (
+            session.calibration_image_size is None
+            or session.calibration_image_size == session.resolution
+        )
+        if session.requires_recalibration:
+            dot_calib = "#EF4444"
+            txt_calib = "Recalibrar"
+        elif calib_available and not res_match:
+            dot_calib = "#F59E0B"
+            txt_calib = "Resolução diverge"
+        elif calib_available:
+            dot_calib = "#10B981"
+            cls_lbl = get_calibration_classification_label(session.calibration_status)
+            txt_calib = f"Ativa ({cls_lbl})"
+        else:
+            dot_calib = "#EF4444"
+            txt_calib = "Indisponível"
 
-        dot_calib = "#10B981" if calib_available else "#EF4444"
-        txt_calib = "Calibrado" if calib_available else "Indisponível"
+        recorder = st.session_state.get("video_recorder")
+        rec_active = bool(recorder is not None and getattr(recorder, "is_recording", False))
+        rec_row = ""
+        if rec_active:
+            el_sec = int(round(getattr(recorder, "elapsed_seconds", 0.0)))
+            mm, ss_rem = divmod(el_sec, 60)
+            rec_row = (
+                f'<div style="display:flex; justify-content:space-between; align-items:center; margin-top:5px; '
+                f'padding-top:5px; border-top:1px solid {COLOR_BORDER};">'
+                f'<span style="color:#FCA5A5; font-weight:600;">Gravação:</span>'
+                f'<span style="display:flex; align-items:center; gap:5px; font-weight:700; color:#F87171;">'
+                f'<span style="width:7px; height:7px; border-radius:50%; background:#EF4444;"></span>REC · {mm:02d}:{ss_rem:02d} ({recorder.frames_written} f)'
+                f"</span></div>"
+            )
 
+        sid_short = session.setup_id if len(session.setup_id) <= 22 else session.setup_id[:20] + ".."
         render_html(f"""
         <div style="background:{COLOR_BG_CARD}; border:1px solid {COLOR_BORDER}; border-radius:6px; padding:0.65rem 0.85rem; margin: 0.75rem 0 1rem 0; font-size:0.8rem;">
             <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:5px;">
@@ -578,12 +824,17 @@ def render_sidebar_hardware_and_params(show_advanced: bool = True) -> None:
                     <span style="width:7px; height:7px; border-radius:50%; background:{dot_right};"></span>{txt_right}
                 </span>
             </div>
-            <div style="display:flex; justify-content:space-between; align-items:center;">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:5px;">
                 <span style="color:{COLOR_TEXT_MUTED};">Calibração Estéreo:</span>
                 <span style="display:flex; align-items:center; gap:5px; font-weight:600; color:{COLOR_TEXT_MAIN if calib_available else COLOR_TEXT_MUTED};">
-                    <span style="width:7px; height:7px; border-radius:50%; background:{dot_calib};"></span>{txt_calib}
+                    <span style="width:7px; height:7px; border-radius:50%; background:{dot_calib};"></span>{html.escape(txt_calib)}
                 </span>
             </div>
+            <div style="display:flex; justify-content:space-between; align-items:center;">
+                <span style="color:{COLOR_TEXT_MUTED};">Sessão Física:</span>
+                <span style="font-family:monospace; font-size:0.74rem; color:#CBD5E1;">{html.escape(sid_short)}</span>
+            </div>
+            {rec_row}
         </div>
         """)
 

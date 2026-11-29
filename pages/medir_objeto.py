@@ -5,7 +5,7 @@ from __future__ import annotations
 import html
 import json
 import logging
-import re
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -15,31 +15,14 @@ import streamlit as st
 
 from src.calibration import StereoCalibrationResult, list_saved_calibration_pairs
 from src.capture import CameraConfig, StereoCameraCapture, StereoPair
-from src.depth import (
-    DepthConfig,
-    DepthResult,
-    estimate_depth,
-    render_depth_visualization,
-)
-from src.disparity import (
-    SGBM_MODES,
-    DisparityResult,
-    SGBMConfig,
-    compute_disparity,
-    estimate_disparity_range,
-    render_disparity_visualization,
-)
+from src.depth import DepthConfig, render_depth_visualization
+from src.disparity import SGBM_MODES, SGBMConfig, render_disparity_visualization
+from src.export import ExportBundleResult, export_measurement_bundle
 from src.measurement import (
-    BoundingBoxProjectionResult,
     MeasurementConfig,
     MeasurementQualityStatus,
-    MeasurementResult,
     PackagingParams,
     create_plane_projection_plotly_figure,
-    measure_object_from_reconstruction,
-    project_bounding_box_to_original_left,
-    project_bounding_box_to_rectified_left,
-    render_bounding_box_projection,
 )
 from src.packaging import (
     DEFAULT_MARGIN_PER_FACE,
@@ -54,23 +37,24 @@ from src.plane import (
     ChessboardPlaneConfig,
     RansacPlaneConfig,
     create_plane_reference,
-    invalidate_plane_reference,
-    load_plane_reference,
+    estimate_plane_from_chessboard_pair,
     save_plane_reference,
+    validate_plane_reference_compatibility,
 )
 from src.pointcloud import (
     PointCloudBounds,
     PointCloudFilterConfig,
     create_point_cloud_plotly_figure,
 )
-from src.reconstruction import (
-    ReconstructionConfig,
-    ReconstructionResult,
-    run_reconstruction_pipeline,
+from src.reconstruction import ReconstructionConfig
+from src.recording import (
+    RECORDING_DISCLAIMER,
+    RecordingArtifactInfo,
+    VideoRecorderSession,
+    compose_recording_frame,
 )
 from src.rectification import (
     RectificationConfig,
-    RectificationResult,
     StereoRectifier,
     create_epipolar_comparison_image,
     evaluate_pair_chessboard_alignment,
@@ -81,6 +65,23 @@ from src.segmentation import (
     render_segmentation_mask_image,
     render_segmentation_overlay,
     render_visual_vs_depth_mask,
+)
+from src.session import (
+    CALIBRATION_DIR,
+    CALIB_PAIRS_DIR,
+    CAPTURES_DIR,
+    InvalidationScope,
+    PhysicalSessionState,
+    PipelineConfigBundle,
+    PipelineRunBundle,
+    SessionReadiness,
+    confirm_operator_review_for_measurement,
+    ensure_app_session_state,
+    generate_capture_id,
+    get_calibration_classification_label,
+    get_plane_reference_ui_state,
+    list_calibration_files,
+    run_full_measurement_pipeline,
 )
 from src.ui_components import (
     format_dim,
@@ -93,18 +94,17 @@ from src.ui_components import (
     render_html,
     render_metric_card,
     render_recommended_card_refactored,
+    render_semantic_banner,
     render_sidebar_hardware_and_params,
+    render_step_ribbon,
+    sanitize_user_facing_text,
 )
 
 logger = logging.getLogger(__name__)
 
-CALIBRATION_DIR = Path("data/calibration")
-CAPTURES_DIR = Path("data/captures")
-CALIB_PAIRS_DIR = Path("data/calibration/pairs")
-
 
 # ============================================================================
-# Helpers de Gerenciamento de Hardware
+# Helpers de Hardware (preservados para sidebar e página de calibração)
 # ============================================================================
 
 
@@ -119,7 +119,13 @@ def get_resolution_dimensions(res_label: str) -> Tuple[int, int]:
 
 
 def stop_cameras() -> None:
-    """Libera os recursos das câmeras e zera os estados ativos."""
+    """Libera os recursos das câmeras, fecha gravação ativa se houver e zera os estados."""
+    recorder: Optional[VideoRecorderSession] = st.session_state.get("video_recorder")
+    if recorder is not None and recorder.is_recording:
+        info = recorder.handle_camera_disconnect("Câmeras desconectadas pelo operador.")
+        if info is not None:
+            st.session_state["last_recording_info"] = info
+
     cam: Optional[StereoCameraCapture] = st.session_state.get("stereo_camera")
     if cam is not None:
         try:
@@ -130,6 +136,8 @@ def stop_cameras() -> None:
 
     st.session_state["camera_streaming"] = False
     st.session_state["last_live_pair"] = None
+    st.session_state["live_frame_timestamps"] = []
+    st.session_state["live_fps_estimate"] = 0.0
 
 
 def start_cameras(left_src: str, right_src: str, width: int, height: int) -> Tuple[bool, str]:
@@ -172,25 +180,18 @@ def start_cameras(left_src: str, right_src: str, width: int, height: int) -> Tup
 
 
 # ============================================================================
-# Helpers Offline (Pares Locais e Arquivos de Calibração)
+# Helpers Offline e Gravação
 # ============================================================================
 
 
-def _list_available_calibration_files() -> List[Path]:
-    """Lista arquivos .npz de calibração (exclui legado pickle por padrão)."""
-    if not CALIBRATION_DIR.exists():
-        return []
-    files = [
-        p for p in sorted(CALIBRATION_DIR.glob("*.npz"))
-        if "legacy" not in p.name.lower()
-    ]
-    # Prioriza a calibração ativa no topo
-    files.sort(key=lambda p: (0 if p.name == "stereo_calibration.npz" else 1, p.name))
-    return files
+def _fmt_pt_opt(val: Optional[float], decimals: int = 2, suffix: str = "") -> str:
+    if val is None or not np.isfinite(val):
+        return "—"
+    return f"{format_ptbr_num(val, decimals)}{suffix}"
 
 
 def _list_offline_pairs(source_dir: Path) -> Dict[str, Dict[str, Path]]:
-    """Retorna dicionário {pair_id: {'left_path': Path, 'right_path': Path}}."""
+    """Retorna dicionário ``{pair_id: {'left_path': Path, 'right_path': Path}}``."""
     items = list_saved_calibration_pairs(source_dir)
     return {
         item["pair_id"]: {
@@ -201,14 +202,7 @@ def _list_offline_pairs(source_dir: Path) -> Dict[str, Dict[str, Path]]:
     }
 
 
-def _fmt_pt_opt(val: Optional[float], decimals: int = 2, suffix: str = "") -> str:
-    if val is None or not np.isfinite(val):
-        return "—"
-    return f"{format_ptbr_num(val, decimals)}{suffix}"
-
-
 def _load_offline_stereo_pair(source_dir: Path, pair_id: str) -> Optional[StereoPair]:
-    """Carrega um par estéreo local por ID sem alterar o estado principal da captura."""
     pairs = _list_offline_pairs(source_dir)
     if pair_id not in pairs:
         return None
@@ -224,7 +218,6 @@ def _load_optional_pair_session_metadata(
     source_dir: Path,
     pair_id: str,
 ) -> Tuple[Optional[str], Optional[str]]:
-    """Lê metadados opcionais de sessão (``<pair_id>_meta.json``) sem alterar capturas."""
     meta_path = source_dir / f"{pair_id}_meta.json"
     if not meta_path.exists():
         return None, None
@@ -241,13 +234,94 @@ def _load_optional_pair_session_metadata(
         return None, None
 
 
-def _rotate_setup_id(current_setup_id: str) -> str:
-    """Gera novo identificador de sessão após invalidação explícita da montagem."""
-    base = (current_setup_id or "sessao_montagem").strip() or "sessao_montagem"
-    match = re.match(r"^(.*)_rev(\d+)$", base)
-    if match:
-        return f"{match.group(1)}_rev{int(match.group(2)) + 1}"
-    return f"{base}_rev2"
+def _clear_active_capture_and_results() -> None:
+    """Limpa captura atual e resultados anteriores sem apagar calibração, plano ou fundo."""
+    st.session_state["captured_pair"] = None
+    st.session_state["captured_pair_label"] = "Par capturado"
+    st.session_state["captured_pair_source_kind"] = "none"
+    st.session_state["captured_pair_is_offline"] = False
+    st.session_state["active_capture_id"] = None
+    st.session_state["active_pipeline_run"] = None
+    st.session_state["last_export_bundle"] = None
+
+
+def _resolve_recording_context() -> Tuple[Optional[StereoPair], str]:
+    """Determina o par de imagens e o rótulo de estado atuais para gravação contínua."""
+    captured_pair: Optional[StereoPair] = st.session_state.get("captured_pair")
+    is_offline = bool(st.session_state.get("captured_pair_is_offline", False))
+    cam_active = (
+        st.session_state.get("stereo_camera") is not None
+        and st.session_state.get("camera_streaming", False)
+    )
+    active_run: Optional[PipelineRunBundle] = st.session_state.get("active_pipeline_run")
+    active_cap_id = st.session_state.get("active_capture_id")
+
+    if captured_pair is not None:
+        if (
+            active_run is not None
+            and active_cap_id is not None
+            and active_run.capture_id == active_cap_id
+            and active_run.recommendation_is_operator_confirmed
+        ):
+            return captured_pair, "REVISAO CONFIRMADA"
+        if is_offline:
+            return captured_pair, "OFFLINE"
+        return captured_pair, "CAPTURA CONGELADA"
+
+    if cam_active:
+        return st.session_state.get("last_live_pair"), "AO VIVO"
+
+    return None, "OFFLINE AGUARDANDO"
+
+
+def _record_current_state_frame(
+    pair: Optional[StereoPair],
+    mode_label: str,
+    pace_realtime: bool = False,
+    force: bool = True,
+    max_dup_frames: int = 15,
+) -> int:
+    """Escreve frame na gravação ativa sem sobrepor resultados de capturas antigas."""
+    recorder: Optional[VideoRecorderSession] = st.session_state.get("video_recorder")
+    if recorder is None or not recorder.is_recording:
+        return 0
+
+    session: Optional[PhysicalSessionState] = st.session_state.get("physical_session")
+    left_id = session.left_camera_source if session else st.session_state.get("left_camera_index", "0")
+    right_id = session.right_camera_source if session else st.session_state.get("right_camera_index", "2")
+    active_cap_id = st.session_state.get("active_capture_id")
+    active_run: Optional[PipelineRunBundle] = st.session_state.get("active_pipeline_run")
+
+    frame = compose_recording_frame(
+        pair=pair,
+        left_source_id=str(left_id),
+        right_source_id=str(right_id),
+        elapsed_s=recorder.elapsed_seconds,
+        mode_label=mode_label,
+        active_capture_id=active_cap_id,
+        pipeline_run=active_run,
+    )
+    return recorder.write_frame(
+        frame,
+        pace_realtime=pace_realtime,
+        max_dup_frames=max_dup_frames,
+        force=force,
+    )
+
+
+def _tick_active_recording(force: bool = False, max_dup_frames: int = 15) -> int:
+    """Atualiza gravação ativa com base no estado corrente (ao vivo, offline ou resultado)."""
+    recorder: Optional[VideoRecorderSession] = st.session_state.get("video_recorder")
+    if recorder is None or not recorder.is_recording:
+        return 0
+    pair, mode_label = _resolve_recording_context()
+    return _record_current_state_frame(
+        pair=pair,
+        mode_label=mode_label,
+        pace_realtime=True,
+        force=force,
+        max_dup_frames=max_dup_frames,
+    )
 
 
 # ============================================================================
@@ -256,10 +330,11 @@ def _rotate_setup_id(current_setup_id: str) -> str:
 
 
 @st.fragment(run_every="0.25s")
-def render_live_camera_pair() -> None:
-    """Renderiza os painéis de visualização em proporção 16:9 contínua."""
+def _render_live_stream_fragment() -> None:
+    """Atualiza periodicamente o preview ao vivo quando as câmeras estão conectadas."""
     cam: Optional[StereoCameraCapture] = st.session_state.get("stereo_camera")
     is_streaming = st.session_state.get("camera_streaming", False)
+    session: Optional[PhysicalSessionState] = st.session_state.get("physical_session")
 
     col_l, col_r = st.columns(2)
 
@@ -268,1386 +343,1687 @@ def render_live_camera_pair() -> None:
             pair = cam.read(flush_buffer=False)
             st.session_state["last_live_pair"] = pair
 
+            now = time.monotonic()
+            ts_list: List[float] = list(st.session_state.get("live_frame_timestamps", []))
+            ts_list.append(now)
+            if len(ts_list) > 15:
+                ts_list = ts_list[-15:]
+            st.session_state["live_frame_timestamps"] = ts_list
+            fps_approx = 0.0
+            if len(ts_list) >= 2:
+                dt = ts_list[-1] - ts_list[0]
+                if dt > 1e-3:
+                    fps_approx = (len(ts_list) - 1) / dt
+            st.session_state["live_fps_estimate"] = fps_approx
+
+            # Grava preview ao vivo somente se não há captura congelada no momento
+            if st.session_state.get("captured_pair") is None:
+                _record_current_state_frame(pair=pair, mode_label="AO VIVO", pace_realtime=True, force=False)
+
             rgb_l = cv2.cvtColor(pair.left, cv2.COLOR_BGR2RGB)
             rgb_r = cv2.cvtColor(pair.right, cv2.COLOR_BGR2RGB)
 
             res_l = f"{pair.left_resolution[0]} × {pair.left_resolution[1]}"
             res_r = f"{pair.right_resolution[0]} × {pair.right_resolution[1]}"
+            fps_txt = f"{format_ptbr_num(fps_approx, 1)} FPS" if fps_approx > 0 else "medindo FPS"
+            dev_l = session.left_camera_source if session else st.session_state.get("left_camera_index", "0")
+            dev_r = session.right_camera_source if session else st.session_state.get("right_camera_index", "2")
 
             with col_l:
                 render_html(f"""
-                <div style="display:flex; justify-content:space-between; font-size:0.8rem; margin-bottom:4px;">
-                    <span style="font-weight:600;">Câmera Esquerda (Referência)</span>
-                    <span style="color:#10B981; font-weight:600;">● Ao vivo ({res_l})</span>
+                <div class="pm-cam-header">
+                    <span class="pm-cam-header-title">Câmera Esquerda (Ref. · dev:{html.escape(str(dev_l))})</span>
+                    <span class="pm-cam-header-badge" style="color:#10B981;">Conectada ({res_l} · {fps_txt})</span>
                 </div>
                 """)
                 st.image(rgb_l, width="stretch")
 
             with col_r:
                 render_html(f"""
-                <div style="display:flex; justify-content:space-between; font-size:0.8rem; margin-bottom:4px;">
-                    <span style="font-weight:600;">Câmera Direita (Auxiliar)</span>
-                    <span style="color:#10B981; font-weight:600;">● Ao vivo ({res_r})</span>
+                <div class="pm-cam-header">
+                    <span class="pm-cam-header-title">Câmera Direita (Aux. · dev:{html.escape(str(dev_r))})</span>
+                    <span class="pm-cam-header-badge" style="color:#10B981;">Conectada ({res_r} · {fps_txt})</span>
                 </div>
                 """)
                 st.image(rgb_r, width="stretch")
 
         except Exception as exc:
+            recorder: Optional[VideoRecorderSession] = st.session_state.get("video_recorder")
+            if recorder is not None and recorder.is_recording:
+                info = recorder.handle_camera_disconnect(f"Falha na leitura: {exc}")
+                if info is not None:
+                    st.session_state["last_recording_info"] = info
+            st.session_state["camera_streaming"] = False
+            st.session_state["camera_error"] = str(exc)
+
             with col_l:
-                render_html(render_camera_viewport_placeholder("Câmera Esquerda", f"Erro: {exc}"))
+                render_html(render_camera_viewport_placeholder("Câmera Esquerda", f"Erro na leitura: {exc}"))
             with col_r:
-                render_html(render_camera_viewport_placeholder("Câmera Direita", f"Erro: {exc}"))
-    else:
-        with col_l:
-            render_html("""
-            <div style="display:flex; justify-content:space-between; font-size:0.8rem; margin-bottom:4px;">
-                <span style="font-weight:600;">Câmera Esquerda (Referência)</span>
-                <span style="color:#64748B;">Desconectada</span>
-            </div>
-            """)
-            render_html(render_camera_viewport_placeholder("Câmera Esquerda", "Aguardando conexão"))
+                render_html(render_camera_viewport_placeholder("Câmera Direita", f"Erro na leitura: {exc}"))
 
-        with col_r:
-            render_html("""
-            <div style="display:flex; justify-content:space-between; font-size:0.8rem; margin-bottom:4px;">
-                <span style="font-weight:600;">Câmera Direita (Auxiliar)</span>
-                <span style="color:#64748B;">Desconectada</span>
-            </div>
-            """)
-            render_html(render_camera_viewport_placeholder("Câmera Direita", "Aguardando conexão"))
+
+def render_live_camera_pair() -> None:
+    """Renderiza visualização das câmeras (ao vivo com fragmento ou placeholder desconectado)."""
+    cam: Optional[StereoCameraCapture] = st.session_state.get("stereo_camera")
+    is_streaming = st.session_state.get("camera_streaming", False)
+
+    if cam is not None and is_streaming:
+        _render_live_stream_fragment()
+        return
+
+    col_l, col_r = st.columns(2)
+    with col_l:
+        render_html("""
+        <div class="pm-cam-header">
+            <span class="pm-cam-header-title">Câmera Esquerda (Referência)</span>
+            <span class="pm-cam-header-badge" style="color:#64748B;">Desconectada</span>
+        </div>
+        """)
+        render_html(render_camera_viewport_placeholder("Câmera Esquerda", "Conecte as câmeras na barra lateral ou carregue um par offline"))
+
+    with col_r:
+        render_html("""
+        <div class="pm-cam-header">
+            <span class="pm-cam-header-title">Câmera Direita (Auxiliar)</span>
+            <span class="pm-cam-header-badge" style="color:#64748B;">Desconectada</span>
+        </div>
+        """)
+        render_html(render_camera_viewport_placeholder("Câmera Direita", "Conecte as câmeras na barra lateral ou carregue um par offline"))
 
 
 # ============================================================================
-# Helpers da Issue #4 (Controles e Abas de Segmentação / Nuvem 3D / Qualidade)
+# Construção de Configuração do Pipeline (Defaults + Avançado)
 # ============================================================================
 
 
-def _render_issue4_controls(
+def _build_pipeline_config_from_state(
     img_width: int,
     img_height: int,
-) -> Tuple[
-    ReconstructionConfig,
-    Optional[StereoPair],
-    Optional[str],
-    Optional[str],
-    Optional[StereoPair],
-    bool,
-    str,
-    int,
-]:
-    """Renderiza controles de sessão física, segmentação, plano de apoio e filtragem 3D."""
-    st.markdown("#### Segmentação e Reconstrução 3D (Issue #4)")
+    seg_strategy: str,
+    plane_method: str,
+    use_bg_for_ransac: bool,
+    board_thickness_mm: float,
+    confirm_on_table: bool,
+) -> PipelineConfigBundle:
+    """Monta ``PipelineConfigBundle`` lendo chaves avançadas do ``session_state`` com defaults seguros."""
+    ss = st.session_state
 
-    if "active_setup_id" not in st.session_state:
-        st.session_state["active_setup_id"] = "sessao_provisoria_expB"
-    if "rec_setup_id_input" not in st.session_state:
-        st.session_state["rec_setup_id_input"] = st.session_state["active_setup_id"]
+    alpha_str = str(ss.get("cv_rect_alpha_mode", "1.0 (preserva campo útil)"))
+    try:
+        alpha_val = float(alpha_str.split(" ")[0])
+    except Exception:
+        alpha_val = 1.0
 
-    if st.session_state.get("rec_invalidation_notice"):
-        st.info(st.session_state.pop("rec_invalidation_notice"))
-
-    col_sid, col_inv = st.columns([2.2, 1.5])
-    with col_sid:
-        active_setup_id = st.text_input(
-            "Sessão física da montagem (setup_id):",
-            key="rec_setup_id_input",
-            help="Identificador declarado da sessão física atual da bancada. Alterar ou invalidar bloqueia referências de sessões anteriores.",
-        ).strip()
-        st.session_state["active_setup_id"] = active_setup_id
-    with col_inv:
-        st.markdown("<div style='height: 27px;'></div>", unsafe_allow_html=True)
-        if st.button(
-            "Invalidar referências (câmera movida / bancada remontada)",
-            width="stretch",
-            key="rec_invalidate_refs_btn",
-        ):
-            new_sid = _rotate_setup_id(active_setup_id)
-            inv_msg = f"Sessão rotacionada para `{new_sid}`."
-            if PLANE_REFERENCE_DEFAULT_PATH.exists():
-                try:
-                    invalidate_plane_reference(
-                        PLANE_REFERENCE_DEFAULT_PATH,
-                        reason=f"Invalidação explícita pelo usuário a partir da sessão '{active_setup_id}'.",
-                    )
-                    inv_msg = (
-                        f"Referência salva em `{PLANE_REFERENCE_DEFAULT_PATH}` marcada como invalidada "
-                        f"e sessão atualizada para `{new_sid}`."
-                    )
-                except Exception as exc:
-                    inv_msg = f"Sessão atualizada para `{new_sid}` (aviso ao invalidar arquivo: {exc})."
-            st.session_state["active_setup_id"] = new_sid
-            st.session_state["rec_setup_id_input"] = new_sid
-            st.session_state["rec_invalidation_notice"] = inv_msg
-            st.rerun()
-
-    st.caption(
-        "Nota de segurança: `setup_id` e assinaturas de calibração registram apenas a identidade declarada da sessão "
-        "e **não** detectam automaticamente movimentações físicas das câmeras."
+    rect_cfg = RectificationConfig(
+        alpha=alpha_val,
+        zero_disparity=bool(ss.get("cv_rect_zero_disp", True)),
     )
 
-    col_seg, col_plane = st.columns(2)
+    use_auto_disp = bool(ss.get("cv_auto_disp", True))
+    range_min_z = float(ss.get("cv_rng_min_z", 0.25))
+    range_max_z = float(ss.get("cv_rng_max_z", 1.50))
 
-    seg_label_map = {
-        "Cor / Intensidade (mesa escura)": "color_intensity",
-        "Subtração de fundo": "background_subtraction",
-        "ROI manual": "manual_roi",
-    }
-    plane_label_map = {
-        "RANSAC (nuvem 3D)": "ransac",
-        "Tabuleiro de referência": "chessboard",
-        "Referência salva local": "saved_reference",
-        "Sem plano (apenas nuvem)": "none",
-    }
+    auto_penalties = bool(ss.get("cv_auto_p", True))
+    p1_manual = None if auto_penalties else int(ss.get("cv_p1", 1176))
+    p2_manual = None if auto_penalties else int(ss.get("cv_p2", 4704))
 
-    with col_seg:
-        seg_label = st.selectbox(
-            "Estratégia de segmentação:",
-            options=list(seg_label_map.keys()),
-            index=0,
-            key="rec_seg_strategy",
-        )
-        seg_strategy = seg_label_map[seg_label]
+    sgbm_cfg = SGBMConfig(
+        min_disparity=int(ss.get("cv_min_disp", 80)),
+        num_disparities=int(ss.get("cv_num_disp", 448)),
+        block_size=int(ss.get("cv_bs", 7)),
+        p1=p1_manual,
+        p2=p2_manual,
+        disp12_max_diff=int(ss.get("cv_d12", 2)),
+        uniqueness_ratio=int(ss.get("cv_uniq", 10)),
+        speckle_window_size=int(ss.get("cv_spk_win", 100)),
+        speckle_range=int(ss.get("cv_spk_rng", 2)),
+        pre_filter_cap=int(ss.get("cv_prefilt", 31)),
+        mode=str(ss.get("cv_mode", "SGBM_3WAY")),
+        use_grayscale=bool(ss.get("cv_gray", False)),
+        use_conservative_masks=bool(ss.get("cv_cons_masks", True)),
+        compute_lrc=bool(ss.get("cv_lrc_chk", True)),
+        apply_lrc_filter=bool(ss.get("cv_lrc_flt", False)),
+        lrc_max_diff_px=float(ss.get("cv_lrc_thr", 1.5)),
+    )
 
-    with col_plane:
-        plane_label = st.selectbox(
-            "Estimação do plano de apoio:",
-            options=list(plane_label_map.keys()),
-            index=0,
-            key="rec_plane_method",
-        )
-        plane_method = plane_label_map[plane_label]
+    depth_cfg = DepthConfig(
+        min_depth_m=float(ss.get("cv_min_z", 0.15)),
+        max_depth_m=float(ss.get("cv_max_z", 2.00)),
+    )
 
-    bg_pair: Optional[StereoPair] = None
-    bg_setup_id: Optional[str] = None
-    bg_calib_fp: Optional[str] = None
-    chessboard_pair: Optional[StereoPair] = None
-    save_plane_clicked = False
-    confirm_on_table = False
-
-    use_bg_for_ransac = False
-    if plane_method == "ransac" and seg_strategy != "background_subtraction":
-        use_bg_for_ransac = st.checkbox(
-            "Usar captura de cenário vazio como base do RANSAC",
-            value=False,
-            key="rec_use_bg_for_ransac",
-        )
-
-    if seg_strategy == "background_subtraction" or use_bg_for_ransac:
-        c_bg1, c_bg2 = st.columns([1.3, 2.2])
-        with c_bg1:
-            bg_src_label = st.selectbox(
-                "Origem do fundo vazio:",
-                options=["Capturas (data/captures)", "Calibração (data/calibration/pairs)"],
-                index=0,
-                key="rec_bg_source",
-            )
-        bg_dir = CAPTURES_DIR if bg_src_label.startswith("Capturas") else CALIB_PAIRS_DIR
-        bg_pairs = _list_offline_pairs(bg_dir)
-        bg_ids = list(bg_pairs.keys())
-        with c_bg2:
-            chosen_bg_id = st.selectbox(
-                "Par de cenário vazio (fundo):",
-                options=bg_ids if bg_ids else ["(nenhum par encontrado)"],
-                index=0,
-                disabled=not bg_ids,
-                key="rec_bg_pair_id",
-            )
-        if bg_ids:
-            bg_pair = _load_offline_stereo_pair(bg_dir, chosen_bg_id)
-            bg_setup_id, bg_calib_fp = _load_optional_pair_session_metadata(bg_dir, chosen_bg_id)
-            if bg_setup_id is None:
-                st.caption(
-                    f"Fundo `{chosen_bg_id}`: captura offline sem metadados de sessão (`setup_id`) — "
-                    "compatibilidade física desconhecida."
-                )
-            else:
-                st.caption(f"Fundo `{chosen_bg_id}` vinculado à sessão `{bg_setup_id}`.")
-
-    board_thickness_mm = 0.0
-    if plane_method == "chessboard":
-        c_cb1, c_cb2, c_cb3, c_cb4 = st.columns([1.4, 1.8, 1.0, 1.2])
-        with c_cb1:
-            cb_src_label = st.selectbox(
-                "Origem do tabuleiro:",
-                options=[
-                    "Capturas (data/captures)",
-                    "Calibração (data/calibration/pairs) — apenas diagnóstico",
-                ],
-                index=0,
-                key="rec_cb_source",
-            )
-        cb_is_calib_dataset = cb_src_label.startswith("Calibração")
-        cb_dir = CALIB_PAIRS_DIR if cb_is_calib_dataset else CAPTURES_DIR
-        cb_pairs = _list_offline_pairs(cb_dir)
-        cb_ids = list(cb_pairs.keys())
-        with c_cb2:
-            chosen_cb_id = st.selectbox(
-                "Par do tabuleiro:",
-                options=cb_ids if cb_ids else ["(nenhum par encontrado)"],
-                index=0,
-                disabled=not cb_ids,
-                key="rec_cb_pair_id",
-            )
-        with c_cb3:
-            board_thickness_mm = st.number_input(
-                "Espessura suporte (mm):",
-                min_value=0.0,
-                max_value=100.0,
-                value=0.0,
-                step=0.5,
-                key="rec_cb_thickness_mm",
-            )
-        confirm_on_table = st.checkbox(
-            f"Confirmo que este par captura o tabuleiro apoiado horizontalmente sobre a mesa da montagem ativa (`{active_setup_id or '—'}`).",
-            value=False,
-            key="rec_cb_confirm_on_table",
-        )
-        with c_cb4:
-            st.markdown("<div style='height: 27px;'></div>", unsafe_allow_html=True)
-            save_plane_clicked = st.button(
-                "Salvar referência local",
-                width="stretch",
-                disabled=(not cb_ids or not confirm_on_table or not active_setup_id),
-                key="rec_save_plane_btn",
-            )
-        if cb_is_calib_dataset:
-            st.warning(
-                "Pares do dataset de calibração (`data/calibration/pairs`) não representam "
-                "automaticamente a mesa da montagem; mantenha-os apenas para diagnóstico."
-            )
-        if cb_ids:
-            chessboard_pair = _load_offline_stereo_pair(cb_dir, chosen_cb_id)
-
-    elif plane_method == "saved_reference":
-        if PLANE_REFERENCE_DEFAULT_PATH.exists():
-            try:
-                saved_ref = load_plane_reference(PLANE_REFERENCE_DEFAULT_PATH)
-                m = saved_ref.metadata
-                inv_txt = " | INVALIDADA" if m.invalidated else ""
-                st.caption(
-                    f"Referência local `{PLANE_REFERENCE_DEFAULT_PATH}`: sessão=`{m.setup_id}`, "
-                    f"par=`{m.source_pair_id}`, uso=`{m.reference_usage}`, espessura={m.board_thickness_m * 1000:.1f} mm{inv_txt}."
-                )
-            except Exception as exc:
-                st.warning(f"Falha ao ler metadados de `{PLANE_REFERENCE_DEFAULT_PATH}`: {exc}")
-        else:
-            st.warning(
-                f"Nenhuma referência salva encontrada em `{PLANE_REFERENCE_DEFAULT_PATH}`. "
-                "Estime via 'Tabuleiro de referência' com confirmação explícita e clique em 'Salvar referência local'."
-            )
-
-    with st.expander("Configurações avançadas (Segmentação, Plano e Filtragem 3D)", expanded=False):
-        r1, r2, r3, r4 = st.columns(4)
-        with r1:
-            use_roi = st.checkbox(
-                "Delimitar ROI manual",
-                value=(seg_strategy == "manual_roi"),
-                key="rec_use_roi",
-            )
-            default_w = max(20, img_width // 2)
-            default_h = max(20, img_height // 2)
-            roi_x = st.number_input("ROI x (px):", 0, max(0, img_width - 1), img_width // 4, 10, disabled=not use_roi, key="rec_roi_x")
-            roi_y = st.number_input("ROI y (px):", 0, max(0, img_height - 1), img_height // 4, 10, disabled=not use_roi, key="rec_roi_y")
-            roi_w = st.number_input("ROI largura (px):", 10, img_width, default_w, 10, disabled=not use_roi, key="rec_roi_w")
-            roi_h = st.number_input("ROI altura (px):", 10, img_height, default_h, 10, disabled=not use_roi, key="rec_roi_h")
-
-        with r2:
-            diff_thr = st.slider("Limiar diferença fundo:", 5, 100, 22, 1, key="rec_diff_thr")
-            use_otsu = st.checkbox("Limiar automático Otsu", value=False, key="rec_use_otsu")
-            min_hsv_v = st.slider("HSV V mínimo (mesa preta):", 10, 200, 60, 5, key="rec_hsv_v")
-            min_hsv_s = st.slider("HSV S mínimo (cor):", 10, 200, 50, 5, key="rec_hsv_s")
-            comp_sel = st.selectbox(
-                "Seleção componente:",
-                options=list(COMPONENT_SELECTION_MODES),
-                index=0,
-                key="rec_comp_sel",
-            )
-
-        with r3:
-            morph_open = st.select_slider("Abertura morfológica:", options=[0, 3, 5, 7, 9, 11], value=5, key="rec_morph_open")
-            morph_close = st.select_slider("Fechamento morfológico:", options=[0, 3, 5, 7, 9, 11, 15], value=9, key="rec_morph_close")
-            min_area_px = st.number_input("Área mín. componente (px):", 50, 50000, 500, 100, key="rec_min_area")
-            ransac_thr_mm = st.number_input("RANSAC limiar (mm):", 1.0, 50.0, 8.0, 1.0, key="rec_ransac_thr")
-            ransac_iters = st.number_input("RANSAC iterações:", 100, 5000, 1000, 100, key="rec_ransac_iters")
-            ransac_min_inl = st.number_input("RANSAC mín. inliers:", 20, 10000, 300, 50, key="rec_ransac_inl")
-            reject_obj_face = st.checkbox("Evitar face do objeto no RANSAC", value=True, key="rec_reject_face")
-
-        with r4:
-            rm_plane = st.checkbox("Remover pontos do plano", value=True, key="rec_rm_plane")
-            plane_rm_mm = st.number_input("Margem plano (mm):", 1.0, 50.0, 8.0, 1.0, disabled=not rm_plane, key="rec_plane_rm_mm")
-            rej_below = st.checkbox("Rejeitar abaixo do plano", value=True, key="rec_rej_below")
-            below_tol_mm = st.number_input("Tolerância abaixo (mm):", 0.0, 30.0, 5.0, 1.0, disabled=not rej_below, key="rec_below_tol_mm")
-            enable_sor = st.checkbox("Filtro estatístico SOR", value=True, key="rec_enable_sor")
-            sor_k = st.number_input("SOR k vizinhos:", 4, 100, 20, 2, disabled=not enable_sor, key="rec_sor_k")
-            sor_std = st.number_input("SOR desvios (std_ratio):", 0.5, 6.0, 2.5, 0.25, disabled=not enable_sor, key="rec_sor_std")
-            preserve_ext = st.checkbox("Preservar extremidades", value=True, disabled=not enable_sor, key="rec_preserve_ext")
-            enable_clust = st.checkbox("Remover pequenos clusters", value=True, key="rec_enable_clust")
-            clust_rad_mm = st.number_input("Raio cluster (mm):", 3.0, 100.0, 15.0, 1.0, disabled=not enable_clust, key="rec_clust_rad_mm")
-            min_clust_pts = st.number_input("Mín. pts cluster:", 5, 1000, 30, 5, disabled=not enable_clust, key="rec_min_clust")
-            max_disp_pts = st.number_input("Máx. pontos Plotly (visual):", 2000, 50000, 15000, 1000, key="rec_max_disp")
-
+    use_roi = seg_strategy == "manual_roi" or bool(ss.get("rec_use_roi", False))
     roi_tuple = (
-        (int(roi_x), int(roi_y), int(roi_w), int(roi_h))
-        if (use_roi or seg_strategy == "manual_roi")
+        (
+            int(ss.get("rec_roi_x", img_width // 4)),
+            int(ss.get("rec_roi_y", img_height // 4)),
+            int(ss.get("rec_roi_w", max(20, img_width // 2))),
+            int(ss.get("rec_roi_h", max(20, img_height // 2))),
+        )
+        if use_roi
         else None
     )
 
     seg_cfg = SegmentationConfig(
         strategy=seg_strategy,
         roi_xywh=roi_tuple,
-        diff_threshold=float(diff_thr),
-        use_otsu=bool(use_otsu),
-        min_hsv_value=int(min_hsv_v),
-        min_hsv_saturation=int(min_hsv_s),
-        morph_open_ksize=int(morph_open),
-        morph_close_ksize=int(morph_close),
-        min_area_px=int(min_area_px),
-        component_selection=str(comp_sel),
+        diff_threshold=float(ss.get("rec_diff_thr", 22.0)),
+        use_otsu=bool(ss.get("rec_use_otsu", False)),
+        min_hsv_value=int(ss.get("rec_hsv_v", 60)),
+        min_hsv_saturation=int(ss.get("rec_hsv_s", 50)),
+        morph_open_ksize=int(ss.get("rec_morph_open", 5)),
+        morph_close_ksize=int(ss.get("rec_morph_close", 9)),
+        min_area_px=int(ss.get("rec_min_area", 500)),
+        component_selection=str(ss.get("rec_comp_sel", "best_score")),
     )
+
     cb_cfg = ChessboardPlaneConfig(
         board_thickness_m=float(board_thickness_mm) / 1000.0,
         confirmed_resting_on_table=bool(confirm_on_table),
     )
+
     ransac_cfg = RansacPlaneConfig(
-        distance_threshold_m=float(ransac_thr_mm) / 1000.0,
-        max_iterations=int(ransac_iters),
-        min_inliers=int(ransac_min_inl),
-        reject_object_face=bool(reject_obj_face),
+        distance_threshold_m=float(ss.get("rec_ransac_thr", 8.0)) / 1000.0,
+        max_iterations=int(ss.get("rec_ransac_iters", 1000)),
+        min_inliers=int(ss.get("rec_ransac_inl", 300)),
+        reject_object_face=bool(ss.get("rec_reject_face", True)),
     )
+
     filter_cfg = PointCloudFilterConfig(
-        reject_below_plane=bool(rej_below),
-        below_plane_tolerance_m=float(below_tol_mm) / 1000.0,
-        remove_plane_points=bool(rm_plane),
-        plane_distance_threshold_m=float(plane_rm_mm) / 1000.0,
-        enable_sor=bool(enable_sor),
-        sor_k_neighbors=int(sor_k),
-        sor_std_ratio=float(sor_std),
-        preserve_extremities=bool(preserve_ext),
-        enable_cluster_removal=bool(enable_clust),
-        cluster_radius_m=float(clust_rad_mm) / 1000.0,
-        min_cluster_points=int(min_clust_pts),
+        reject_below_plane=bool(ss.get("rec_rej_below", True)),
+        below_plane_tolerance_m=float(ss.get("rec_below_tol_mm", 5.0)) / 1000.0,
+        remove_plane_points=bool(ss.get("rec_rm_plane", True)),
+        plane_distance_threshold_m=float(ss.get("rec_plane_rm_mm", 8.0)) / 1000.0,
+        enable_sor=bool(ss.get("rec_enable_sor", True)),
+        sor_k_neighbors=int(ss.get("rec_sor_k", 20)),
+        sor_std_ratio=float(ss.get("rec_sor_std", 2.5)),
+        preserve_extremities=bool(ss.get("rec_preserve_ext", True)),
+        enable_cluster_removal=bool(ss.get("rec_enable_clust", True)),
+        cluster_radius_m=float(ss.get("rec_clust_rad_mm", 15.0)) / 1000.0,
+        min_cluster_points=int(ss.get("rec_min_clust", 30)),
     )
 
     recon_cfg = ReconstructionConfig(
+        bounds=PointCloudBounds(),
         segmentation=seg_cfg,
         plane_method=plane_method,
         chessboard_plane=cb_cfg,
         ransac_plane=ransac_cfg,
         filtering=filter_cfg,
     )
-    return (
-        recon_cfg,
-        bg_pair,
-        bg_setup_id,
-        bg_calib_fp,
-        chessboard_pair,
-        save_plane_clicked,
-        active_setup_id,
-        int(max_disp_pts),
+
+    pkg_params = PackagingParams(
+        margin_per_face_cm=float(ss.get("margin_per_face", DEFAULT_MARGIN_PER_FACE)),
+        wall_thickness_cm=float(ss.get("wall_thickness", DEFAULT_WALL_THICKNESS)),
+        min_occupancy_threshold_pct=float(ss.get("min_occupancy_threshold", DEFAULT_MIN_OCCUPANCY_THRESHOLD)),
+    )
+
+    proj_lbl = str(ss.get("cv_proj_space", "Imagem esquerda original"))
+    proj_space = "rectified_left" if proj_lbl.startswith("Imagem esquerda retificada") else "original_left"
+
+    return PipelineConfigBundle(
+        rect_config=rect_cfg,
+        use_auto_disparity=use_auto_disp,
+        range_min_z_m=range_min_z,
+        range_max_z_m=range_max_z,
+        sgbm_config=sgbm_cfg,
+        depth_config=depth_cfg,
+        reconstruction_config=recon_cfg,
+        measurement_config=MeasurementConfig(),
+        packaging_params=pkg_params,
+        use_bg_for_ransac=bool(use_bg_for_ransac),
+        max_display_points=int(ss.get("rec_max_disp", 15000)),
+        projection_space=proj_space,
     )
 
 
-def _render_issue4_tabs(
-    sub_seg: Any,
-    sub_cloud: Any,
-    sub_obb: Any,
-    sub_qual: Any,
-    rect_res: RectificationResult,
-    recon_res: Optional[ReconstructionResult],
-    meas_res: Optional[MeasurementResult],
-    proj_res: Optional[BoundingBoxProjectionResult],
-    recon_error_msg: Optional[str],
-    max_display_points: int,
-) -> None:
-    """Renderiza as abas de segmentação, nuvem 3D interativa, OBB 3D e qualidade."""
-    if recon_res is None:
-        msg = recon_error_msg or "Reconstrução 3D indisponível para a configuração atual."
-        for tab in (sub_seg, sub_cloud, sub_obb, sub_qual):
-            with tab:
-                st.warning(msg)
+# ============================================================================
+# Painéis de Sessão Física, Consistência de Etapas e Gravação
+# ============================================================================
+
+
+def compute_measurement_step_ribbon_states(
+    session: PhysicalSessionState,
+    readiness: SessionReadiness,
+    cam_active: bool,
+    captured_pair_present: bool,
+    captured_pair_is_offline: bool,
+    active_run: Optional[PipelineRunBundle],
+) -> List[Dict[str, str]]:
+    """Calcula estados coerentes da barra de etapas diferenciando captura de preparação."""
+    plane_ui = get_plane_reference_ui_state(session)
+    bg_ok = (not readiness.background_required) or readiness.background_ready
+    calib_ok = readiness.calibration_ready and readiness.calibration_resolution_match
+    area_ok = readiness.plane_ready and bg_ok and calib_ok
+
+    # Etapa 1: Câmeras e Calibração
+    if not readiness.calibration_ready:
+        s1_tone = "blocked"
+        s1_sub = "Recalibrar" if session.requires_recalibration else "Calibração pendente"
+    elif not readiness.calibration_resolution_match:
+        s1_tone = "blocked"
+        s1_sub = "Resolução diverge"
+    elif cam_active:
+        s1_tone = "done"
+        s1_sub = "Câmeras conectadas"
+    elif captured_pair_present:
+        s1_tone = "active"
+        s1_sub = "Par offline carregado" if captured_pair_is_offline else "Captura carregada"
+    else:
+        s1_tone = "active"
+        s1_sub = "Aguardando conexão"
+
+    # Etapa 2: Área de medição (plano + fundo)
+    if readiness.plane_required and plane_ui["code"] in ("invalidada", "incompativel"):
+        s2_tone = "blocked"
+        s2_sub = f"Plano {plane_ui['label'].lower()}"
+    elif not readiness.plane_required and not bg_ok:
+        s2_tone = "warning"
+        s2_sub = "Fundo pendente"
+    elif area_ok:
+        s2_tone = "done"
+        s2_sub = "Preparação concluída"
+    else:
+        s2_tone = "warning"
+        s2_sub = "Preparação pendente"
+
+    # Etapa 3: Posicionar objeto (nunca concluída em verde se a preparação estiver pendente)
+    if area_ok and captured_pair_present:
+        s3_tone = "done"
+        s3_sub = "Captura disponível"
+    elif area_ok:
+        s3_tone = "active"
+        s3_sub = "Posicionar e capturar"
+    elif captured_pair_present:
+        s3_tone = "warning"
+        s3_sub = "Captura (prep. pendente)"
+    else:
+        s3_tone = "pending"
+        s3_sub = "Aguarda preparação"
+
+    # Etapa 4: Capturar e medir
+    if active_run is not None:
+        meas = active_run.measurement
+        if active_run.error_message is not None or (
+            meas is not None and meas.quality_status == MeasurementQualityStatus.BLOCKED
+        ):
+            s4_tone = "blocked"
+            s4_sub = "Processado (bloqueado)"
+        elif meas is not None and meas.quality_status == MeasurementQualityStatus.ESTIMATED_REQUIRES_REVIEW:
+            s4_tone = "warning"
+            s4_sub = "Processado (revisão)"
+        else:
+            s4_tone = "done"
+            s4_sub = "Medição executada"
+    elif readiness.ready_for_measurement:
+        s4_tone = "active"
+        s4_sub = "Pronto para medir"
+    elif captured_pair_present and calib_ok:
+        s4_tone = "warning"
+        s4_sub = "Somente diagnóstico"
+    else:
+        s4_tone = "pending"
+        s4_sub = "Aguarda preparação"
+
+    # Etapa 5: Resultado
+    if active_run is None:
+        s5_tone = "pending"
+        s5_sub = "Pendente"
+    else:
+        meas = active_run.measurement
+        if active_run.error_message is not None or (
+            meas is not None and meas.quality_status == MeasurementQualityStatus.BLOCKED
+        ):
+            s5_tone = "blocked"
+            s5_sub = "Bloqueado"
+        elif meas is not None and meas.quality_status == MeasurementQualityStatus.ESTIMATED_REQUIRES_REVIEW:
+            s5_tone = "warning"
+            s5_sub = (
+                "Confirmado (revisão)"
+                if active_run.recommendation_is_operator_confirmed
+                else "Requer revisão"
+            )
+        else:
+            s5_tone = "done"
+            s5_sub = "Estimativa disponível"
+
+    return [
+        {"step": "Etapa 1", "title": "Preparar câmeras", "subtitle": s1_sub, "tone": s1_tone},
+        {"step": "Etapa 2", "title": "Área de medição", "subtitle": s2_sub, "tone": s2_tone},
+        {"step": "Etapa 3", "title": "Posicionar objeto", "subtitle": s3_sub, "tone": s3_tone},
+        {"step": "Etapa 4", "title": "Capturar e medir", "subtitle": s4_sub, "tone": s4_tone},
+        {"step": "Etapa 5", "title": "Resultado", "subtitle": s5_sub, "tone": s5_tone},
+    ]
+
+
+def get_measure_loaded_button_state(
+    captured_pair_present: bool,
+    calibration_present: bool,
+    readiness: SessionReadiness,
+    cam_active: bool,
+) -> Dict[str, Any]:
+    """Define habilitação, rótulo e modo diagnóstico do botão para o par carregado."""
+    base_ok = (
+        captured_pair_present
+        and calibration_present
+        and readiness.calibration_ready
+        and readiness.calibration_resolution_match
+    )
+    if not base_ok:
+        return {
+            "enabled": False,
+            "label": "Medir par atual",
+            "button_type": "secondary",
+            "is_diagnostic_only": False,
+            "help": "Carregue um par compatível com a calibração ativa para processar.",
+        }
+    if readiness.ready_for_measurement:
+        return {
+            "enabled": True,
+            "label": "Medir par atual",
+            "button_type": "primary" if not cam_active else "secondary",
+            "is_diagnostic_only": False,
+            "help": "Executa o pipeline completo de medição sobre o par atual.",
+        }
+    return {
+        "enabled": True,
+        "label": "Processar diagnóstico (sem medição válida)",
+        "button_type": "secondary",
+        "is_diagnostic_only": True,
+        "help": (
+            "Não existe preparação operacional completa (ex.: plano de apoio válido). "
+            "Executa apenas processamento diagnóstico; dimensões e recomendação permanecerão bloqueadas."
+        ),
+    }
+
+
+@st.fragment(run_every="0.25s")
+def _render_active_recording_fragment() -> None:
+    """Atualiza gravação ativa periodicamente em modo ao vivo ou offline, com ou sem resultados."""
+    recorder: Optional[VideoRecorderSession] = st.session_state.get("video_recorder")
+    if recorder is None or not recorder.is_recording:
         return
 
-    seg = recon_res.segmentation
-    qual = recon_res.quality
-    plane_res = recon_res.plane_result
-    elig = recon_res.eligibility
+    _tick_active_recording(force=False)
 
-    with sub_seg:
-        if not elig.eligible:
-            st.info(
-                f"Medição automática bloqueada ({len(elig.blocking_reasons)} motivo(s)); "
-                "visualizações diagnósticas permanecem disponíveis abaixo."
-            )
-        c_s1, c_s2, c_s3 = st.columns(3)
-        with c_s1:
-            mask_vis = render_segmentation_mask_image(seg)
-            st.image(cv2.cvtColor(mask_vis, cv2.COLOR_BGR2RGB), caption="Máscara visual do objeto (2D)", width="stretch")
-        with c_s2:
-            overlay_vis = render_segmentation_overlay(rect_res.left_rectified, seg)
-            st.image(cv2.cvtColor(overlay_vis, cv2.COLOR_BGR2RGB), caption="Sobreposição na imagem esquerda retificada", width="stretch")
-        with c_s3:
-            vs_depth_vis = render_visual_vs_depth_mask(seg)
-            st.image(cv2.cvtColor(vs_depth_vis, cv2.COLOR_BGR2RGB), caption="Máscara visual vs profundidade válida (sem preenchimento)", width="stretch")
+    el_sec = int(round(recorder.elapsed_seconds))
+    mm, ss_rem = divmod(el_sec, 60)
+    vid_dur = format_ptbr_num(recorder.estimated_video_duration_s, 1)
+    fname = recorder.filepath.name if recorder.filepath else "gravando..."
 
-        sm1, sm2, sm3, sm4 = st.columns(4)
-        with sm1:
-            render_html(render_metric_card("Área máscara visual", f"{qual.visual_mask_area_px} px", f"{format_ptbr_num(qual.visual_mask_area_pct_valid, 1)}% da área retificada"))
-        with sm2:
-            render_html(render_metric_card("Pixels c/ Z válido", f"{qual.object_valid_depth_pixels} px", "dentro da máscara visual"))
-        with sm3:
-            render_html(render_metric_card("Cobertura Z no objeto", f"{format_ptbr_num(qual.object_depth_coverage_pct, 1)}%", f"estratégia: {seg.strategy_used}"))
-        with sm4:
-            amb_txt = "Sim (ambígua)" if seg.is_ambiguous else "Não"
-            render_html(render_metric_card("Componentes candidatas", str(len(seg.components)), f"ambiguidade: {amb_txt}"))
+    render_html(f"""
+    <div class="pm-card-subtle" style="border-left: 4px solid #EF4444; margin-bottom: 0.45rem;">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:4px;">
+            <span style="font-weight:700; font-size:0.86rem; color:#F87171;">
+                REC · Tempo real: {mm:02d}:{ss_rem:02d}
+            </span>
+            <span style="font-size:0.75rem; color:#CBD5E1;">
+                Vídeo: {vid_dur} s ({recorder.frames_written} frames)
+            </span>
+        </div>
+        <div style="font-size:0.74rem; color:#94A3B8; margin-top:4px;">
+            Arquivo: <code>{html.escape(fname)}</code> ({html.escape(recorder.format_label)})
+        </div>
+    </div>
+    """)
 
-        for warn in seg.warnings:
-            st.warning(warn)
-
-    with sub_cloud:
-        if not elig.eligible:
-            st.info(
-                f"Medição automática bloqueada ({len(elig.blocking_reasons)} motivo(s)); "
-                "visualização 3D permanece disponível para diagnóstico."
-            )
-        c_p1, c_p2, c_p3, c_p4 = st.columns([1.4, 1.4, 1.0, 1.0])
-        with c_p1:
-            view_mode = st.selectbox(
-                "Exibição da nuvem:",
-                options=["Depois da filtragem", "Antes da filtragem", "Antes vs Depois", "Cena completa + Objeto"],
-                index=0,
-                key="rec_cloud_view_mode",
-            )
-        with c_p2:
-            color_options = ["rgb", "depth_z"]
-            if qual.plane_available:
-                color_options.insert(1, "height_above_plane")
-            color_mode = st.selectbox(
-                "Coloração dos pontos:",
-                options=color_options,
-                index=0,
-                key="rec_cloud_color_mode",
-            )
-        with c_p3:
-            st.markdown("<div style='height: 27px;'></div>", unsafe_allow_html=True)
-            show_plane = st.checkbox(
-                "Exibir plano de apoio",
-                value=qual.plane_available,
-                disabled=not qual.plane_available,
-                key="rec_show_plane",
-            )
-        with c_p4:
-            obb_available = bool(meas_res is not None and meas_res.success and meas_res.bounding_box is not None)
-            st.markdown("<div style='height: 27px;'></div>", unsafe_allow_html=True)
-            show_obb = st.checkbox(
-                "Exibir Bounding Box 3D",
-                value=obb_available,
-                disabled=not obb_available,
-                key="rec_show_obb",
-            )
-
-        active_plane = plane_res.plane if (plane_res.success and show_plane) else None
-        active_obb = meas_res.bounding_box if (obb_available and show_obb and meas_res is not None) else None
-        if view_mode == "Antes da filtragem":
-            prim = recon_res.object_cloud_raw
-            sec = None
-            p_name, s_name = "Objeto bruto", ""
-        elif view_mode == "Antes vs Depois":
-            prim = recon_res.object_cloud_filtered
-            sec = recon_res.object_cloud_raw
-            p_name, s_name = "Objeto filtrado", "Objeto antes da filtragem"
-        elif view_mode == "Cena completa + Objeto":
-            prim = recon_res.object_cloud_filtered
-            sec = recon_res.scene_cloud
-            p_name, s_name = "Objeto filtrado", "Cenário completo"
-        else:
-            prim = recon_res.object_cloud_filtered
-            sec = None
-            p_name, s_name = "Objeto filtrado", ""
-
-        if prim.is_empty and (sec is None or sec.is_empty):
-            st.info("Nenhum ponto 3D válido disponível para visualização neste modo.")
-        else:
-            fig, was_subsampled = create_point_cloud_plotly_figure(
-                primary_cloud=prim,
-                primary_name=p_name,
-                secondary_cloud=sec,
-                secondary_name=s_name,
-                plane=active_plane,
-                show_plane=bool(show_plane and active_plane is not None),
-                color_mode=color_mode,
-                max_display_points=max_display_points,
-                title=f"Reconstrução 3D — {view_mode} (referencial esquerdo retificado, m)",
-                bounding_box=active_obb,
-                show_bounding_box=bool(active_obb is not None),
-            )
-            st.plotly_chart(fig, width="stretch", key="exp_cloud_3d_chart")
-            if was_subsampled:
-                st.caption(
-                    f"Exibição subamostrada para até {max_display_points} pontos por traço por desempenho visual; "
-                    "todo o processamento utilizou a nuvem completa."
-                )
-
-    with sub_obb:
-        _render_issue5_obb_tab(recon_res=recon_res, meas_res=meas_res, proj_res=proj_res)
-
-    with sub_qual:
-        st.markdown("#### Elegibilidade para Medição Automática (Issue #5)")
-        elig_border = "#10B981" if elig.eligible else "#EF4444"
-        elig_title = (
-            "Elegível algoritmicamente para Issue #5 (aguardando validação física na Issue #8)"
-            if elig.eligible
-            else "Medição automática bloqueada"
+    rc1, rc2 = st.columns(2)
+    with rc1:
+        st.button(
+            "Iniciar gravação",
+            width="stretch",
+            disabled=True,
+            key="rec_video_start_btn_active",
         )
-        reasons_html = ""
-        if elig.blocking_reasons:
-            items = "".join(f"<li>{html.escape(r)}</li>" for r in elig.blocking_reasons)
-            reasons_html = f"<ul style='margin:0.4rem 0 0 1.2rem; color:#FCA5A5; font-size:0.82rem;'>{items}</ul>"
+    with rc2:
+        if st.button(
+            "Parar gravação",
+            width="stretch",
+            type="primary",
+            key="rec_video_stop_btn",
+        ):
+            _tick_active_recording(force=(recorder.frames_written == 0), max_dup_frames=4)
+            art = recorder.stop()
+            st.session_state["last_recording_info"] = art
+            st.rerun()
+
+
+def _render_session_and_recording_bar(
+    session: PhysicalSessionState,
+    readiness: SessionReadiness,
+    captured_pair: Optional[StereoPair],
+) -> None:
+    """Renderiza faixa compacta de gerenciamento da sessão física e controles de gravação."""
+    col_sess, col_rec = st.columns([1.35, 1.15])
+
+    with col_sess:
+        cls_lbl = get_calibration_classification_label(session.calibration_status)
+        calib_txt = f"{session.calibration_name or 'Nenhuma'} ({cls_lbl})"
+        tone_color = (
+            "#10B981"
+            if readiness.status_code == "pronta"
+            else ("#EF4444" if readiness.status_code == "requer_recalibracao" else "#F59E0B")
+        )
+        bg_txt = (
+            f"Disponível ({session.background_pair_id})"
+            if session.background_pair is not None
+            else ("Opcional" if not readiness.background_required else "Pendente")
+        )
+        plane_ui = get_plane_reference_ui_state(session)
+        plane_txt = (
+            plane_ui["label"]
+            if readiness.plane_required
+            else "Opcional (RANSAC)"
+        )
+        plane_color = plane_ui["color"] if readiness.plane_required else "#94A3B8"
+
         render_html(f"""
-        <div class="pm-card" style="border-left: 4px solid {elig_border}; margin-bottom: 1rem;">
-            <div style="font-weight: 700; color: #F1F5F9; font-size: 0.95rem;">
-                {html.escape(elig_title)}
+        <div class="pm-card-subtle" style="border-left: 4px solid {tone_color}; margin-bottom: 0.45rem;">
+            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px;">
+                <span style="font-weight:700; font-size:0.88rem; color:#F1F5F9;">
+                    Sessão Física: <code>{html.escape(session.setup_id)}</code>
+                </span>
+                <span style="font-size:0.78rem; font-weight:700; color:{tone_color};">
+                    {html.escape(readiness.status_label)}
+                </span>
             </div>
-            <div style="font-size: 0.8rem; color: #94A3B8; margin-top: 0.25rem;">
-                Status: <code>{html.escape(elig.status)}</code> | Precisão dimensional validada fisicamente: <strong>Não (Issue #8)</strong>
-            </div>
-            {reasons_html}
-            <div style="font-size: 0.78rem; color: #CBD5E1; margin-top: 0.45rem;">
-                {html.escape(elig.disclaimer)}
+            <div style="font-size:0.76rem; color:#94A3B8; margin-top:4px; line-height:1.45;">
+                <strong>Calibração:</strong> {html.escape(calib_txt)} |
+                <strong>Resolução:</strong> {session.resolution[0]}×{session.resolution[1]}<br/>
+                <strong>Fundo:</strong> {html.escape(bg_txt)} |
+                <strong>Plano de apoio:</strong> <span style="color:{plane_color}; font-weight:600;">{html.escape(plane_txt)}</span>
             </div>
         </div>
         """)
 
-        if recon_res.background_compatibility is not None:
-            bgc = recon_res.background_compatibility
+        with st.expander("Informar movimentação das câmeras ou alteração de cenário", expanded=False):
             st.caption(
-                f"Compatibilidade do fundo vazio: `{bgc.status}` | "
-                f"Imobilidade física comprovada por metadados: `Não`"
+                "Metadados da sessão não detectam movimentação física automaticamente. "
+                "Informe abaixo apenas o que foi alterado na bancada:"
             )
-
-        st.markdown("#### Indicadores de Qualidade da Reconstrução")
-        q1, q2, q3, q4 = st.columns(4)
-        with q1:
-            render_html(render_metric_card("Pontos iniciais (objeto)", str(qual.initial_point_count), f"cena completa: {qual.scene_point_count} pts"))
-        with q2:
-            render_html(render_metric_card("Pontos finais (filtrados)", str(qual.final_point_count), f"{format_ptbr_num(qual.retained_point_pct, 1)}% retidos"))
-        with q3:
-            if qual.plane_available and qual.plane_rmse_m is not None:
-                render_html(
-                    render_metric_card(
-                        f"Plano ({qual.plane_method})",
-                        f"{format_ptbr_num(qual.plane_rmse_m * 1000.0, 2)} mm",
-                        f"status: {qual.plane_quality_status} | inliers: {qual.plane_inlier_count}",
+            ci1, ci2, ci3 = st.columns(3)
+            with ci1:
+                if st.button(
+                    "Câmeras movidas entre si",
+                    width="stretch",
+                    help="Alterou a geometria relativa entre esquerda e direita: exige recalibração e invalida plano, fundo e resultados.",
+                    key="inv_rel_geom_btn",
+                ):
+                    msg = session.invalidate(
+                        InvalidationScope.RELATIVE_CAMERA_GEOMETRY,
+                        "Operador informou movimentação relativa entre as câmeras.",
                     )
+                    _clear_active_capture_and_results()
+                    st.session_state["session_notice"] = msg
+                    st.rerun()
+            with ci2:
+                if st.button(
+                    "Conjunto movido na mesa",
+                    width="stretch",
+                    help="Moveu o suporte inteiro em relação à mesa: preserva a calibração estéreo, mas invalida plano, fundo e resultados.",
+                    key="inv_rig_table_btn",
+                ):
+                    msg = session.invalidate(
+                        InvalidationScope.RIG_MOVED_ON_TABLE,
+                        "Operador informou movimentação do conjunto estéreo sobre a mesa.",
+                    )
+                    _clear_active_capture_and_results()
+                    st.session_state["session_notice"] = msg
+                    st.rerun()
+            with ci3:
+                if st.button(
+                    "Fundo ou luz alterados",
+                    width="stretch",
+                    help="Alterou fundo ou iluminação: preserva calibração e plano de apoio, limpando apenas a referência do fundo e resultados.",
+                    key="inv_bg_light_btn",
+                ):
+                    msg = session.invalidate(
+                        InvalidationScope.BACKGROUND_OR_LIGHTING,
+                        "Operador informou alteração de fundo ou iluminação.",
+                    )
+                    st.session_state["active_pipeline_run"] = None
+                    st.session_state["last_export_bundle"] = None
+                    st.session_state["session_notice"] = msg
+                    st.rerun()
+
+    with col_rec:
+        recorder: Optional[VideoRecorderSession] = st.session_state.get("video_recorder")
+        if recorder is None:
+            recorder = VideoRecorderSession()
+            st.session_state["video_recorder"] = recorder
+
+        is_rec = bool(recorder.is_recording)
+        last_rec: Optional[RecordingArtifactInfo] = st.session_state.get("last_recording_info")
+
+        if is_rec:
+            _render_active_recording_fragment()
+        else:
+            rec_sub = (
+                f"Último vídeo: {last_rec.filename} — Vídeo: {format_ptbr_num(last_rec.duration_s, 1)} s | "
+                f"Tempo real: {format_ptbr_num(last_rec.wall_duration_s, 1)} s ({last_rec.verified_readable_frames} frames)"
+                if (last_rec is not None and last_rec.valid)
+                else "Gera composição visual com as câmeras, bounding box, dimensões e recomendação (sem áudio)."
+            )
+            render_html(f"""
+            <div class="pm-card-subtle" style="border-left: 4px solid #334155; margin-bottom: 0.45rem;">
+                <div style="font-weight:700; font-size:0.86rem; color:#F1F5F9;">
+                    Gravação da Demonstração (Composição da Aplicação)
+                </div>
+                <div style="font-size:0.74rem; color:#94A3B8; margin-top:4px;">
+                    {html.escape(rec_sub)}
+                </div>
+            </div>
+            """)
+
+            rc1, rc2 = st.columns(2)
+            with rc1:
+                if st.button(
+                    "Iniciar gravação",
+                    width="stretch",
+                    key="rec_video_start_btn",
+                ):
+                    start_res = recorder.start()
+                    if start_res.started:
+                        initial_pair, mode_lbl = _resolve_recording_context()
+                        _record_current_state_frame(
+                            pair=initial_pair,
+                            mode_label=mode_lbl,
+                            pace_realtime=False,
+                            force=True,
+                        )
+                        if start_res.used_fallback:
+                            st.session_state["session_notice"] = (
+                                f"Gravação iniciada com codec alternativo: {start_res.format_label}."
+                            )
+                        st.rerun()
+                    else:
+                        st.error(start_res.error_message or "Falha ao iniciar gravação de vídeo.")
+            with rc2:
+                st.button(
+                    "Parar gravação",
+                    width="stretch",
+                    disabled=True,
+                    key="rec_video_stop_btn_idle",
+                )
+
+        if (not is_rec) and last_rec is not None:
+            if last_rec.valid and last_rec.filepath is not None and last_rec.filepath.exists():
+                dl_col1, dl_col2 = st.columns([1.4, 1.0])
+                with dl_col1:
+                    st.caption(
+                        f"{last_rec.format_label} | {last_rec.width}×{last_rec.height} | "
+                        f"{format_ptbr_num(last_rec.fps, 1)} FPS | Vídeo: {format_ptbr_num(last_rec.duration_s, 1)} s | "
+                        f"Tempo real: {format_ptbr_num(last_rec.wall_duration_s, 1)} s ({last_rec.verified_readable_frames} frames)"
+                    )
+                with dl_col2:
+                    mime = "video/mp4" if last_rec.filepath.suffix.lower() == ".mp4" else "application/octet-stream"
+                    with last_rec.filepath.open("rb") as fh:
+                        st.download_button(
+                            "Baixar vídeo",
+                            data=fh.read(),
+                            file_name=last_rec.filename,
+                            mime=mime,
+                            width="stretch",
+                            key="rec_video_download_btn",
+                        )
+                st.caption(RECORDING_DISCLAIMER)
+            elif last_rec.error_message:
+                st.warning(f"Gravação encerrada sem arquivo válido: {last_rec.error_message}")
+
+
+# ============================================================================
+# Etapa 1 e Etapa 2 (Preparação de Câmeras, Fundo e Plano de Apoio)
+# ============================================================================
+
+
+def _render_stage1_cameras_and_offline(
+    session: PhysicalSessionState,
+    captured_pair: Optional[StereoPair],
+    active_run: Optional[PipelineRunBundle],
+) -> None:
+    """Renderiza Etapa 1: calibração rápida, viewports e carregamento offline opcional."""
+    st.markdown("### Etapa 1 — Preparar câmeras")
+
+    calib_files = list_calibration_files(CALIBRATION_DIR)
+    if not calib_files:
+        st.error("Nenhum arquivo de calibração (.npz) encontrado em data/calibration/.")
+    else:
+        calib_names = [p.name for p in calib_files]
+        active_name = session.calibration_name if session.calibration_name in calib_names else calib_names[0]
+        c_cal1, c_cal2 = st.columns([2.0, 2.2])
+        with c_cal1:
+            sel_calib = st.selectbox(
+                "Calibração estéreo da sessão:",
+                options=calib_names,
+                index=calib_names.index(active_name),
+                key="m_stage1_calib_select",
+            )
+            sel_path = CALIBRATION_DIR / sel_calib
+            if sel_calib != session.calibration_name:
+                try:
+                    loaded = StereoCalibrationResult.load(sel_path)
+                    actions = session.apply_calibration(loaded, sel_path)
+                    st.session_state["calibration_result"] = loaded
+                    st.session_state["active_calibration_path"] = str(sel_path)
+                    st.session_state["active_pipeline_run"] = None
+                    if actions:
+                        st.session_state["session_notice"] = " ".join(actions)
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Falha ao carregar calibração '{sel_calib}': {exc}")
+        with c_cal2:
+            cls_lbl = get_calibration_classification_label(session.calibration_status)
+            calib_res: Optional[StereoCalibrationResult] = st.session_state.get("calibration_result")
+            if calib_res is not None:
+                st.caption(
+                    f"Classificação: **{cls_lbl}** | Baseline: **{format_ptbr_num(calib_res.baseline_cm, 2)} cm** | "
+                    f"RMS estéreo: **{format_ptbr_num(calib_res.stereo_rms, 3)} px** | "
+                    f"Resolução esperada: **{calib_res.image_size[0]}×{calib_res.image_size[1]}**"
+                )
+
+    # Viewports lado a lado
+    if captured_pair is None:
+        render_live_camera_pair()
+    else:
+        pair_label = st.session_state.get("captured_pair_label", "Par capturado")
+        is_offline = bool(st.session_state.get("captured_pair_is_offline", False))
+        proj_space = active_run.params_snapshot.get("projection_space", "original_left") if active_run else "original_left"
+
+        left_show = captured_pair.left
+        left_tag = "Offline · Original" if is_offline else "Captura · Original"
+        left_col_hex = "#38BDF8"
+        right_show = captured_pair.right
+        right_tag = "Offline · Original" if is_offline else "Captura · Original"
+
+        if active_run is not None and active_run.capture_id == st.session_state.get("active_capture_id"):
+            meas = active_run.measurement
+            if meas is not None and meas.success:
+                if proj_space == "rectified_left" and active_run.left_annotated_rectified_bgr is not None:
+                    left_show = active_run.left_annotated_rectified_bgr
+                    left_tag = "OBB 3D · Retificada" + (" · Offline" if is_offline else "")
+                    if active_run.rectification is not None:
+                        right_show = active_run.rectification.right_rectified
+                        right_tag = "Retificada" + (" · Offline" if is_offline else "")
+                elif active_run.left_annotated_original_bgr is not None:
+                    left_show = active_run.left_annotated_original_bgr
+                    left_tag = "OBB 3D · Original" + (" · Offline" if is_offline else "")
+                left_col_hex = "#F59E0B" if meas.quality_status == MeasurementQualityStatus.ESTIMATED_REQUIRES_REVIEW else "#10B981"
+            elif meas is not None:
+                left_tag = "Bloqueada · Offline" if is_offline else "Bloqueada"
+                left_col_hex = "#EF4444"
+
+        col_l, col_r = st.columns(2)
+        with col_l:
+            res_l = f"{left_show.shape[1]} × {left_show.shape[0]}"
+            render_html(f"""
+            <div class="pm-cam-header">
+                <span class="pm-cam-header-title">Câmera Esquerda (Referência)</span>
+                <span class="pm-cam-header-badge" style="color:{left_col_hex};">{html.escape(left_tag)} ({res_l})</span>
+            </div>
+            """)
+            st.image(cv2.cvtColor(left_show, cv2.COLOR_BGR2RGB), width="stretch")
+        with col_r:
+            res_r = f"{right_show.shape[1]} × {right_show.shape[0]}"
+            render_html(f"""
+            <div class="pm-cam-header">
+                <span class="pm-cam-header-title">Câmera Direita (Auxiliar)</span>
+                <span class="pm-cam-header-badge" style="color:#38BDF8;">{html.escape(right_tag)} ({res_r})</span>
+            </div>
+            """)
+            st.image(cv2.cvtColor(right_show, cv2.COLOR_BGR2RGB), width="stretch")
+
+        active_cap_id = st.session_state.get("active_capture_id") or "—"
+        orig_lbl = "Diagnóstico offline" if is_offline else "Captura da sessão"
+        st.caption(f"Captura ativa: `{pair_label}` | Origem: {orig_lbl} | ID: `{active_cap_id}`")
+
+    with st.expander("Carregar par estéreo local (modo diagnóstico offline)", expanded=False):
+        st.caption(
+            "Pares carregados offline permanecem identificados como diagnósticos offline "
+            "com compatibilidade física desconhecida, nunca como medição física validada."
+        )
+        col_src, col_pid, col_btn = st.columns([1.4, 2.2, 1.2])
+        with col_src:
+            offline_src = st.selectbox(
+                "Origem offline:",
+                options=["Capturas (data/captures)", "Calibração (data/calibration/pairs)"],
+                index=0,
+                key="offline_pair_source",
+            )
+        src_dir = CAPTURES_DIR if offline_src.startswith("Capturas") else CALIB_PAIRS_DIR
+        available_pairs = _list_offline_pairs(src_dir)
+        pair_ids = list(available_pairs.keys())
+
+        with col_pid:
+            chosen_pid = st.selectbox(
+                "Par estéreo local:",
+                options=pair_ids if pair_ids else ["(nenhum par encontrado)"],
+                index=0,
+                disabled=not pair_ids,
+                key="offline_pair_id",
+            )
+        with col_btn:
+            st.markdown("<div style='height: 27px;'></div>", unsafe_allow_html=True)
+            if st.button("Carregar par offline", width="stretch", disabled=not pair_ids, key="load_offline_pair_btn"):
+                loaded_pair = _load_offline_stereo_pair(src_dir, chosen_pid)
+                if loaded_pair is None:
+                    st.error(f"Falha ao carregar imagens do par {chosen_pid}.")
+                else:
+                    _clear_active_capture_and_results()
+                    st.session_state["captured_pair"] = loaded_pair
+                    st.session_state["captured_pair_label"] = chosen_pid
+                    st.session_state["captured_pair_source_kind"] = "offline_file"
+                    st.session_state["captured_pair_is_offline"] = True
+                    st.session_state["active_capture_id"] = generate_capture_id("offline")
+                    _record_current_state_frame(pair=loaded_pair, mode_label="OFFLINE", pace_realtime=True, force=True)
+                    st.rerun()
+
+
+def _render_stage2_area_preparation(
+    session: PhysicalSessionState,
+    calibration: Optional[StereoCalibrationResult],
+) -> Tuple[str, str, bool, Optional[StereoPair], float, bool]:
+    """Renderiza Etapa 2: preparação do fundo (quando necessário) e do plano de apoio."""
+    st.markdown("### Etapa 2 — Preparar a área de medição")
+
+    seg_options = {
+        "Contraste sobre mesa escura (não exige fundo prévio)": "color_intensity",
+        "Subtração de fundo (cenário vazio prévio)": "background_subtraction",
+        "Região manual (ROI)": "manual_roi",
+    }
+    plane_options = {
+        "Tabuleiro apoiado na mesa (recomendado)": "saved_reference",
+        "Estimativa automática da cena (RANSAC)": "ransac",
+        "Tabuleiro direto no pipeline (diagnóstico)": "chessboard",
+    }
+
+    c_m1, c_m2 = st.columns(2)
+    with c_m1:
+        seg_label = st.selectbox(
+            "Como destacar o objeto:",
+            options=list(seg_options.keys()),
+            index=0,
+            key="op_seg_strategy_label",
+        )
+        seg_strategy = seg_options[seg_label]
+    with c_m2:
+        plane_label = st.selectbox(
+            "Como definir o plano da mesa:",
+            options=list(plane_options.keys()),
+            index=0,
+            key="op_plane_method_label",
+        )
+        plane_method = plane_options[plane_label]
+
+    use_bg_for_ransac = False
+    if plane_method == "ransac" and seg_strategy != "background_subtraction":
+        use_bg_for_ransac = st.checkbox(
+            "Opcional: usar captura da mesa vazia para auxiliar o RANSAC",
+            value=False,
+            key="op_use_bg_for_ransac",
+        )
+
+    cam: Optional[StereoCameraCapture] = st.session_state.get("stereo_camera")
+    cam_active = cam is not None and st.session_state.get("camera_streaming", False)
+
+    # Subseção A: Captura de fundo (exibida apenas quando necessária/opcionalmente solicitada)
+    needs_bg = (seg_strategy == "background_subtraction") or (plane_method == "ransac" and use_bg_for_ransac)
+    if needs_bg:
+        with st.container(border=True):
+            st.markdown("**Referência do fundo vazio (sem objeto)**")
+            cb1, cb2, cb3 = st.columns([1.3, 1.8, 1.1])
+            with cb1:
+                if st.button(
+                    "Capturar fundo sem objeto",
+                    width="stretch",
+                    disabled=not cam_active,
+                    key="stage2_capture_bg_btn",
+                ):
+                    if cam is not None and cam_active:
+                        try:
+                            bg_pair = cam.read(flush_buffer=True)
+                            _, _, pid = cam.save_pair(pair=bg_pair, directory=str(CAPTURES_DIR), prefix="bg")
+                            session.register_background_capture(bg_pair, pair_id=pid, is_offline=False)
+                            st.session_state["active_pipeline_run"] = None
+                            st.session_state["session_notice"] = f"Fundo vazio '{pid}' capturado e vinculado à sessão."
+                            st.rerun()
+                        except Exception as exc:
+                            st.error(f"Falha ao capturar fundo: {exc}")
+            with cb2:
+                off_bg_pairs = _list_offline_pairs(CAPTURES_DIR)
+                off_bg_ids = list(off_bg_pairs.keys())
+                sel_off_bg = st.selectbox(
+                    "Ou selecionar captura local de fundo:",
+                    options=off_bg_ids if off_bg_ids else ["(nenhuma captura)"],
+                    index=0,
+                    disabled=not off_bg_ids,
+                    key="stage2_offline_bg_id",
+                )
+            with cb3:
+                st.markdown("<div style='height: 27px;'></div>", unsafe_allow_html=True)
+                if st.button("Usar fundo local", width="stretch", disabled=not off_bg_ids, key="stage2_use_off_bg_btn"):
+                    bg_pair = _load_offline_stereo_pair(CAPTURES_DIR, sel_off_bg)
+                    if bg_pair is not None:
+                        b_sid, b_fp = _load_optional_pair_session_metadata(CAPTURES_DIR, sel_off_bg)
+                        session.register_background_capture(
+                            bg_pair,
+                            pair_id=sel_off_bg,
+                            is_offline=True,
+                            setup_id_override=b_sid,
+                            calib_fp_override=b_fp,
+                        )
+                        st.session_state["active_pipeline_run"] = None
+                        st.rerun()
+
+            if session.background_pair is not None:
+                st.caption(
+                    f"Fundo ativo: `{session.background_pair_id}` | capturado em: `{session.background_captured_at}` | "
+                    f"origem: `{'offline' if session.background_is_offline else 'sessão atual'}`."
                 )
             else:
-                render_html(render_metric_card("Plano de apoio", "Indisponível", f"método: {qual.plane_method}"))
-        with q4:
-            render_html(render_metric_card("Tempo Issue #4", f"{format_ptbr_num(recon_res.total_time_ms, 1)} ms", "seg + plano + filtros"))
+                st.warning("Nenhuma imagem de fundo capturada para esta sessão.")
+    else:
+        st.caption("Segmentação selecionada não exige captura prévia do fundo vazio.")
 
-        if qual.plane_available and qual.plane_normal is not None and qual.plane_d is not None:
-            nx, ny, nz = qual.plane_normal
-            st.code(
-                f"Equação do plano: {nx:+.4f}*X {ny:+.4f}*Y {nz:+.4f}*Z + ({qual.plane_d:+.4f}) = 0 (m)\n"
-                f"Resíduos: RMSE={_fmt_pt_opt(qual.plane_rmse_m * 1000.0 if qual.plane_rmse_m is not None else None, 3, ' mm')} | "
-                f"Máx={_fmt_pt_opt(qual.plane_max_residual_m * 1000.0 if qual.plane_max_residual_m is not None else None, 3, ' mm')} | "
-                f"Inliers={qual.plane_inlier_count}",
-                language="text",
-            )
-        elif plane_res.failure_reason:
-            st.warning(f"Plano não estimado: {plane_res.failure_reason}")
+    # Subseção B: Plano de apoio via tabuleiro
+    board_thickness_mm = float(st.session_state.get("stage2_board_thickness_mm", session.plane_board_thickness_mm or 0.0))
+    confirm_on_table = bool(st.session_state.get("stage2_confirm_on_table", False))
+    chessboard_pair: Optional[StereoPair] = None
 
-        st.markdown("#### Pontos Removidos por Etapa de Filtragem")
-        rows_html = []
-        for step in recon_res.filter_result.steps:
-            status_lbl = "Ativa" if step.enabled else "Inativa"
-            rows_html.append(
-                f"<tr>"
-                f"<td style='font-weight:600;'>{html.escape(step.step_name)}</td>"
-                f"<td>{status_lbl}</td>"
-                f"<td>{step.input_count}</td>"
-                f"<td>{step.output_count}</td>"
-                f"<td style='font-weight:600;'>{step.removed_count} ({format_ptbr_num(step.removed_pct, 1)}%)</td>"
-                f"<td style='color:#94A3B8; font-size:0.8rem;'>{html.escape(step.details)}</td>"
-                f"</tr>"
-            )
-        render_html(
-            "<div style='overflow-x:auto;'><table class='pm-table'>"
-            "<thead><tr><th>Etapa</th><th>Estado</th><th>Entrada</th><th>Saída</th><th>Removidos</th><th>Detalhes</th></tr></thead>"
-            f"<tbody>{''.join(rows_html)}</tbody></table></div>"
-        )
+    if plane_method in ("saved_reference", "chessboard"):
+        with st.container(border=True):
+            st.markdown("**Plano de apoio com tabuleiro de calibração sobre a mesa**")
+            cp1, cp2 = st.columns([1.2, 2.0])
+            with cp1:
+                board_thickness_mm = st.number_input(
+                    "Distância tabuleiro -> mesa (mm):",
+                    min_value=0.0,
+                    max_value=100.0,
+                    value=float(board_thickness_mm),
+                    step=0.5,
+                    help="Espessura física do suporte do tabuleiro apoiado sobre a mesa.",
+                    key="stage2_board_thickness_mm",
+                )
+            with cp2:
+                st.markdown("<div style='height: 18px;'></div>", unsafe_allow_html=True)
+                confirm_on_table = st.checkbox(
+                    "Confirmo que o tabuleiro está apoiado horizontalmente sobre a mesa.",
+                    value=confirm_on_table,
+                    help=f"A referência será vinculada à sessão física atual ({session.setup_id}).",
+                    key="stage2_confirm_on_table",
+                )
 
-        for warn in qual.warnings:
-            st.warning(warn)
+            ca1, ca2, ca3 = st.columns([1.4, 1.8, 1.3])
+            with ca1:
+                if st.button(
+                    "Capturar tabuleiro e salvar plano",
+                    type="primary",
+                    width="stretch",
+                    disabled=(not cam_active or not confirm_on_table or calibration is None),
+                    key="stage2_capture_save_plane_btn",
+                ):
+                    if cam is not None and cam_active and calibration is not None:
+                        try:
+                            cb_pair = cam.read(flush_buffer=True)
+                            _, _, cb_pid = cam.save_pair(pair=cb_pair, directory=str(CAPTURES_DIR), prefix="plane_cb")
+                            maps, _ = StereoRectifier().get_maps(calibration, RectificationConfig())
+                            p_res = estimate_plane_from_chessboard_pair(
+                                pair=cb_pair,
+                                calibration=calibration,
+                                maps=maps,
+                                config=ChessboardPlaneConfig(
+                                    board_thickness_m=float(board_thickness_mm) / 1000.0,
+                                    confirmed_resting_on_table=True,
+                                ),
+                                source_pair_id=cb_pid,
+                            )
+                            if not p_res.success or p_res.plane is None:
+                                st.error(p_res.failure_reason or "Falha ao estimar o plano a partir do tabuleiro.")
+                            else:
+                                ref = create_plane_reference(
+                                    plane_result=p_res,
+                                    calibration=calibration,
+                                    maps=maps,
+                                    setup_id=session.setup_id,
+                                    source_pair_id=cb_pid,
+                                    confirmed_resting_on_table=True,
+                                    reference_usage=PLANE_REFERENCE_USAGE_PHYSICAL,
+                                )
+                                saved_p = save_plane_reference(ref, PLANE_REFERENCE_DEFAULT_PATH)
+                                compat = validate_plane_reference_compatibility(
+                                    ref,
+                                    calibration,
+                                    maps,
+                                    expected_setup_id=session.setup_id,
+                                )
+                                session.register_plane_reference(
+                                    ref=ref,
+                                    board_thickness_mm=board_thickness_mm,
+                                    filepath=saved_p,
+                                    compat=compat,
+                                )
+                                st.session_state["active_pipeline_run"] = None
+                                st.session_state["plane_just_saved"] = True
+                                st.rerun()
+                        except Exception as exc:
+                            st.error(f"Erro ao estimar plano do tabuleiro: {exc}")
 
-        render_html(f"""
-        <div class="pm-card-subtle" style="margin-top:0.5rem; border-left: 3px solid #38BDF8;">
-            <div style="font-size:0.8rem; color:#E2E8F0;">
-                <strong>Aviso de validação:</strong> {html.escape(qual.validation_disclaimer)}
-            </div>
-        </div>
-        """)
+            with ca2:
+                cb_src_lbl = st.selectbox(
+                    "Par offline de tabuleiro (diagnóstico):",
+                    options=["Capturas (data/captures)", "Calibração (data/calibration/pairs)"],
+                    index=0,
+                    key="stage2_cb_off_src",
+                )
+                cb_dir = CAPTURES_DIR if cb_src_lbl.startswith("Capturas") else CALIB_PAIRS_DIR
+                cb_pairs = _list_offline_pairs(cb_dir)
+                cb_ids = list(cb_pairs.keys())
+                chosen_cb_id = st.selectbox(
+                    "Selecionar par do tabuleiro:",
+                    options=cb_ids if cb_ids else ["(nenhum par encontrado)"],
+                    index=0,
+                    disabled=not cb_ids,
+                    key="stage2_cb_off_id",
+                )
+                if cb_ids:
+                    chessboard_pair = _load_offline_stereo_pair(cb_dir, chosen_cb_id)
+            with ca3:
+                st.markdown("<div style='height: 27px;'></div>", unsafe_allow_html=True)
+                if st.button(
+                    "Estimar com par local",
+                    width="stretch",
+                    disabled=(chessboard_pair is None or not confirm_on_table or calibration is None),
+                    key="stage2_save_off_plane_btn",
+                ):
+                    if chessboard_pair is not None and calibration is not None:
+                        try:
+                            maps, _ = StereoRectifier().get_maps(calibration, RectificationConfig())
+                            p_res = estimate_plane_from_chessboard_pair(
+                                pair=chessboard_pair,
+                                calibration=calibration,
+                                maps=maps,
+                                config=ChessboardPlaneConfig(
+                                    board_thickness_m=float(board_thickness_mm) / 1000.0,
+                                    confirmed_resting_on_table=True,
+                                ),
+                                source_pair_id=chosen_cb_id,
+                            )
+                            if not p_res.success or p_res.plane is None:
+                                st.error(p_res.failure_reason or "Falha ao detectar cantos do tabuleiro.")
+                            else:
+                                ref = create_plane_reference(
+                                    plane_result=p_res,
+                                    calibration=calibration,
+                                    maps=maps,
+                                    setup_id=session.setup_id,
+                                    source_pair_id=chosen_cb_id,
+                                    confirmed_resting_on_table=True,
+                                    reference_usage=PLANE_REFERENCE_USAGE_PHYSICAL,
+                                )
+                                saved_p = save_plane_reference(ref, PLANE_REFERENCE_DEFAULT_PATH)
+                                compat = validate_plane_reference_compatibility(
+                                    ref,
+                                    calibration,
+                                    maps,
+                                    expected_setup_id=session.setup_id,
+                                )
+                                session.register_plane_reference(
+                                    ref=ref,
+                                    board_thickness_mm=board_thickness_mm,
+                                    filepath=saved_p,
+                                    compat=compat,
+                                )
+                                st.session_state["active_pipeline_run"] = None
+                                st.session_state["plane_just_saved"] = True
+                                st.rerun()
+                        except Exception as exc:
+                            st.error(f"Erro ao estimar plano com par local: {exc}")
+
+            if st.session_state.pop("plane_just_saved", False):
+                render_html(
+                    render_semantic_banner(
+                        title="Plano de apoio salvo — retire o tabuleiro",
+                        body=(
+                            "Referência da mesa estimada e salva com sucesso. "
+                            "Retire o tabuleiro de calibração da área de medição antes de posicionar e capturar o objeto."
+                        ),
+                        level="success",
+                    )
+                )
+
+            plane_ui = get_plane_reference_ui_state(session)
+            if session.plane_reference is not None:
+                m = session.plane_reference.metadata
+                st.caption(
+                    f"Referência salva: par `{m.source_pair_id}` | sessão `{m.setup_id}` | "
+                    f"espessura `{format_ptbr_num(m.board_thickness_m * 1000.0, 1)} mm` | "
+                    f"status: **{plane_ui['label']}** ({plane_ui['subtext']})."
+                )
+            elif plane_ui["code"] == "invalidada":
+                st.caption(
+                    f"Referência do plano: **Invalidada** ({plane_ui['subtext']}). "
+                    "Estime e salve uma nova referência nesta etapa."
+                )
+            else:
+                st.caption("Referência do plano: **Pendente** — estime e salve o plano antes de medir.")
+
+    return seg_strategy, plane_method, use_bg_for_ransac, chessboard_pair, board_thickness_mm, confirm_on_table
 
 
-def _render_issue5_obb_tab(
-    recon_res: ReconstructionResult,
-    meas_res: Optional[MeasurementResult],
-    proj_res: Optional[BoundingBoxProjectionResult],
+# ============================================================================
+# Etapa 5 — Apresentação dos Resultados, Revisão do Operador e Exportação
+# ============================================================================
+
+
+def _render_stage5_results(
+    run: Optional[PipelineRunBundle],
+    session: PhysicalSessionState,
+    captured_pair: Optional[StereoPair],
 ) -> None:
-    """Renderiza a aba técnica da Bounding Box 3D e dimensões (Issue #5)."""
-    st.markdown("#### Bounding Box 3D e Referencial do Plano (Issue #5)")
+    """Renderiza Etapa 5 respeitando elegibilidade, status de qualidade e confirmação."""
+    st.markdown("### Etapa 5 — Resultado da medição")
 
-    if meas_res is None or not meas_res.success or meas_res.bounding_box is None:
-        st.info(
-            "Bounding Box 3D não calculada para esta captura "
-            "(medição bloqueada pela elegibilidade ou geometria degenerada)."
-        )
-        if meas_res is not None and meas_res.blocking_reasons:
-            for r in meas_res.blocking_reasons:
-                st.warning(r)
+    if captured_pair is None or run is None:
+        c1, c2, c3, c4 = st.columns(4)
+        with c1:
+            render_html(render_metric_card("Comprimento", "—", "aguardando captura"))
+        with c2:
+            render_html(render_metric_card("Largura", "—", "aguardando captura"))
+        with c3:
+            render_html(render_metric_card("Altura", "—", "aguardando captura"))
+        with c4:
+            render_html(render_metric_card("Volume Delimitador", "—", "caixa delimitadora 3D"))
         return
 
-    obb = meas_res.bounding_box
-    qual = meas_res.quality
-    frame = obb.plane_frame
-    ortho = frame.verify_orthonormality()
-
-    c_m1, c_m2, c_m3, c_m4 = st.columns(4)
-    with c_m1:
+    if run.error_message is not None:
         render_html(
-            render_metric_card(
-                "Orientação na mesa",
-                f"{format_ptbr_num(obb.orientation_deg, 1)}°",
-                f"mod 90°: {format_ptbr_num(obb.orientation_deg_mod90, 1)}°"
-                + (" | base ~quadrada" if obb.is_nearly_square else ""),
+            render_semantic_banner(
+                title="Falha no processamento da captura",
+                body=run.error_message,
+                level="error",
             )
         )
-    with c_m2:
-        dens_str = (
-            f"{format_ptbr_num(qual.point_density_per_cm2, 1)} pts/cm²"
-            if qual.point_density_per_cm2 is not None
-            else "—"
-        )
+        c1, c2, c3, c4 = st.columns(4)
+        with c1:
+            render_html(render_metric_card("Comprimento", "—", "erro no pipeline"))
+        with c2:
+            render_html(render_metric_card("Largura", "—", "erro no pipeline"))
+        with c3:
+            render_html(render_metric_card("Altura", "—", "erro no pipeline"))
+        with c4:
+            render_html(render_metric_card("Volume Delimitador", "—", "erro no pipeline"))
+        return
+
+    meas = run.measurement
+    if meas is None or not meas.success or meas.bounding_box is None or meas.quality_status == MeasurementQualityStatus.BLOCKED:
+        reasons = [sanitize_user_facing_text(r) for r in (meas.blocking_reasons if meas is not None else ["Resultado de medição indisponível."])]
         render_html(
-            render_metric_card(
-                "Pontos na OBB",
-                str(qual.points_used),
-                f"densidade base: {dens_str}",
+            render_semantic_banner(
+                title="Medição automática bloqueada",
+                body=(
+                    "As dimensões não podem ser exibidas como resultado válido e a recomendação de embalagem "
+                    "foi bloqueada. Realize uma nova captura ou corrija a preparação da sessão na Etapa 2."
+                ),
+                level="error",
+                items=reasons,
+                footer="Resultados de capturas anteriores não são reutilizados quando a medição atual é bloqueada.",
             )
         )
-    with c_m3:
+        c1, c2, c3, c4 = st.columns(4)
+        with c1:
+            render_html(render_metric_card("Comprimento", "—", "medição bloqueada"))
+        with c2:
+            render_html(render_metric_card("Largura", "—", "medição bloqueada"))
+        with c3:
+            render_html(render_metric_card("Altura", "—", "medição bloqueada"))
+        with c4:
+            render_html(render_metric_card("Volume Delimitador", "—", "medição bloqueada"))
+
+        if run.reconstruction is not None and not run.reconstruction.object_cloud_filtered.is_empty:
+            st.markdown("#### Nuvem de Pontos 3D (Diagnóstico)")
+            fig_blk, _ = create_point_cloud_plotly_figure(
+                primary_cloud=run.reconstruction.object_cloud_filtered,
+                primary_name="Objeto filtrado (diagnóstico)",
+                plane=run.reconstruction.plane_result.plane if run.reconstruction.plane_result.success else None,
+                show_plane=run.reconstruction.plane_result.success,
+                color_mode="height_above_plane" if run.reconstruction.plane_result.success else "rgb",
+                max_display_points=15000,
+                title="Nuvem 3D Diagnóstica (medição bloqueada)",
+            )
+            st.plotly_chart(fig_blk, width="stretch", key="top_cloud_3d_blocked")
+        return
+
+    obb = meas.bounding_box
+    readiness = meas.recommendation_readiness
+    requires_review = meas.quality_status == MeasurementQualityStatus.ESTIMATED_REQUIRES_REVIEW
+    is_confirmed = run.recommendation_is_operator_confirmed
+
+    # Banner de estado de qualidade
+    ctx_parts = []
+    if run.is_synthetic:
+        ctx_parts.append("Cenário sintético")
+    elif run.is_offline_diagnostic:
+        ctx_parts.append("Diagnóstico offline")
+    else:
+        ctx_parts.append("Sessão de bancada")
+    if session.calibration_status == "provisoria":
+        ctx_parts.append("calibração provisória")
+    ctx_parts.append("medição estimada — pendente de validação experimental")
+    ctx_str = " | ".join(ctx_parts)
+
+    if requires_review:
+        raw_rev = readiness.review_reasons if readiness is not None else meas.quality.review_reasons
+        rev_reasons = [sanitize_user_facing_text(r) for r in raw_rev]
         render_html(
-            render_metric_card(
-                "Ocupação espacial",
-                f"{qual.occupied_octants_count}/8 octantes",
-                f"lacuna base: {format_ptbr_num((qual.base_gap_m or 0.0) * 1000.0, 1)} mm",
+            render_semantic_banner(
+                title="Medição estimada — REQUER REVISÃO do operador",
+                body=(
+                    "Foram detectados indícios de cobertura parcial ou incerteza geométrica nesta captura. "
+                    "Recomenda-se prioritariamente realizar uma nova captura com melhor enquadramento ou iluminação. "
+                    "Caso deseje apenas consultar uma sugestão de embalagem com base nesta estimativa, "
+                    "confirme explicitamente a revisão abaixo."
+                ),
+                level="warning",
+                items=rev_reasons,
+                footer=ctx_str,
             )
         )
-    with c_m4:
-        coh_ok = bool(obb.coherence_checks.get("is_coherent", False))
+    else:
         render_html(
-            render_metric_card(
-                "Coerência numérica",
-                "Aprovada" if coh_ok else "Falhou",
-                f"det(R)={ortho['determinant']:.3f} | orto={ortho['max_ortho_error']:.1e}",
+            render_semantic_banner(
+                title="Medição estimada sem alertas críticos",
+                body=sanitize_user_facing_text(meas.disclaimer),
+                level="teal",
+                footer=f"{ctx_str} | Compatibilidade física declarada: {meas.physical_compatibility_status}",
             )
         )
 
-    st.markdown("##### Projeção 2D sobre o Plano de Apoio (Fecho Convexo e Retângulo Mínimo)")
-    if not recon_res.object_cloud_filtered.is_empty:
-        fig_2d = create_plane_projection_plotly_figure(
-            cloud=recon_res.object_cloud_filtered,
-            obb=obb,
-        )
-        st.plotly_chart(fig_2d, width="stretch", key="exp_plane_proj_2d")
-
-    col_ref, col_axes = st.columns(2)
-    with col_ref:
-        st.markdown("##### Referencial Local Alinhado ao Plano `(O; u, v, n)`")
-        st.code(
-            f"O (no plano, m): ({frame.origin[0]:+.4f}, {frame.origin[1]:+.4f}, {frame.origin[2]:+.4f})\n"
-            f"u (tangente):    ({frame.u_axis[0]:+.4f}, {frame.u_axis[1]:+.4f}, {frame.u_axis[2]:+.4f})\n"
-            f"v (tangente):    ({frame.v_axis[0]:+.4f}, {frame.v_axis[1]:+.4f}, {frame.v_axis[2]:+.4f})\n"
-            f"n (normal obj.): ({frame.n_axis[0]:+.4f}, {frame.n_axis[1]:+.4f}, {frame.n_axis[2]:+.4f})\n"
-            f"d (m): {frame.plane_d:+.4f} | |n·O+d| = {ortho['origin_plane_residual_m']:.2e} m",
-            language="text",
-        )
-    with col_axes:
-        st.markdown("##### Eixos Ortonormais da Bounding Box 3D")
-        st.code(
-            f"axis_L (Comprimento): ({obb.axis_length[0]:+.4f}, {obb.axis_length[1]:+.4f}, {obb.axis_length[2]:+.4f})\n"
-            f"axis_W (Largura):     ({obb.axis_width[0]:+.4f}, {obb.axis_width[1]:+.4f}, {obb.axis_width[2]:+.4f})\n"
-            f"axis_H (Altura):      ({obb.axis_height[0]:+.4f}, {obb.axis_height[1]:+.4f}, {obb.axis_height[2]:+.4f})\n"
-            f"Centro 3D (m):        ({obb.center_3d_m[0]:+.4f}, {obb.center_3d_m[1]:+.4f}, {obb.center_3d_m[2]:+.4f})\n"
-            f"Base 3D (m):          ({obb.base_center_3d_m[0]:+.4f}, {obb.base_center_3d_m[1]:+.4f}, {obb.base_center_3d_m[2]:+.4f})",
-            language="text",
+    # Cards dimensionais
+    sub_lbl = "estimativa (requer revisão)" if requires_review else "estimativa OBB 3D"
+    c1, c2, c3, c4 = st.columns(4)
+    with c1:
+        render_html(render_metric_card("Comprimento", format_dim(obb.length_cm), f"{sub_lbl} · maior eixo na base"))
+    with c2:
+        render_html(render_metric_card("Largura", format_dim(obb.width_cm), f"{sub_lbl} · menor eixo na base"))
+    with c3:
+        render_html(render_metric_card("Altura", format_dim(obb.height_cm), f"{sub_lbl} · perpendicular à mesa"))
+    with c4:
+        render_html(
+            render_metric_card(
+                "Volume Delimitador",
+                format_liters(obb.bounding_volume_liters),
+                f"{format_ptbr_num(obb.bounding_volume_cm3, 0)} cm³ (OBB 3D)",
+            )
         )
 
-    st.markdown("##### Vértices 3D (m) e Projeção 2D")
-    v_rows = []
-    for i in range(8):
-        vx, vy, vz = obb.vertices_3d_m[i]
-        face_lbl = "Base (h=0)" if i < 4 else "Topo (h=H)"
-        if proj_res is not None and proj_res.vertices_valid[i]:
-            uv_txt = f"({proj_res.vertices_2d[i, 0]:.1f}, {proj_res.vertices_2d[i, 1]:.1f}) px"
-            in_txt = "Sim" if proj_res.vertices_in_frame[i] else "Fora do quadro"
+    for warn in meas.warnings:
+        st.warning(sanitize_user_facing_text(warn))
+
+    # Fluxo de revisão explícita do operador quando requires_review
+    if requires_review and not is_confirmed:
+        can_confirm = (
+            meas.eligibility.eligible
+            and meas.physical_compatibility_status != "known_incompatible"
+        )
+        with st.container(border=True):
+            st.markdown("**Revisão do operador**")
+            if not can_confirm:
+                st.error(
+                    "Esta captura possui incompatibilidade geométrica conhecida e não permite "
+                    "liberar sugestão de embalagem."
+                )
+            else:
+                st.caption(
+                    "Priorize uma nova captura. Se desejar consultar a sugestão de embalagem apenas como "
+                    "referência estimada, confirme que revisou os alertas acima:"
+                )
+                ack = st.checkbox(
+                    "Confirmo que revisei os alertas e compreendo que trata-se de estimativa não validada fisicamente.",
+                    value=False,
+                    key=f"op_ack_{run.measurement_id}",
+                )
+                op_note = st.text_input(
+                    "Observação do operador (opcional):",
+                    value="",
+                    key=f"op_note_{run.measurement_id}",
+                )
+                if st.button(
+                    "Confirmar revisão e consultar sugestão de embalagem",
+                    disabled=not ack,
+                    key=f"op_confirm_btn_{run.measurement_id}",
+                ):
+                    try:
+                        pkg_cfg = PackagingParams(
+                            margin_per_face_cm=float(st.session_state.get("margin_per_face", DEFAULT_MARGIN_PER_FACE)),
+                            wall_thickness_cm=float(st.session_state.get("wall_thickness", DEFAULT_WALL_THICKNESS)),
+                            min_occupancy_threshold_pct=float(
+                                st.session_state.get("min_occupancy_threshold", DEFAULT_MIN_OCCUPANCY_THRESHOLD)
+                            ),
+                        )
+                        confirm_operator_review_for_measurement(
+                            run=run,
+                            packaging_params=pkg_cfg,
+                            operator_note=op_note,
+                        )
+                        _record_current_state_frame(
+                            pair=run.pair,
+                            mode_label="REVISAO CONFIRMADA",
+                            pace_realtime=True,
+                            force=True,
+                        )
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Não foi possível liberar a sugestão: {exc}")
+
+    # Recomendação de embalagem (automática OU liberada após revisão do operador)
+    eff_rec: Optional[RecommendationResult] = run.effective_recommendation
+    if eff_rec is not None:
+        st.markdown("#### Recomendação de Embalagem")
+        if is_confirmed and run.operator_confirmation is not None:
+            render_html(
+                render_semantic_banner(
+                    title="Sugestão liberada após revisão do operador",
+                    body=sanitize_user_facing_text(run.operator_confirmation.disclaimer),
+                    level="warning",
+                    footer=(
+                        f"Confirmado em {run.operator_confirmation.confirmed_at}"
+                        + (f" | Nota: {run.operator_confirmation.operator_note}" if run.operator_confirmation.operator_note else "")
+                    ),
+                )
+            )
         else:
-            uv_txt = "Inválido"
-            in_txt = "Não"
-        v_rows.append(
-            f"<tr><td>V{i}</td><td>{face_lbl}</td>"
-            f"<td>{vx:+.4f}</td><td>{vy:+.4f}</td><td>{vz:+.4f}</td>"
-            f"<td>{uv_txt}</td><td>{in_txt}</td></tr>"
-        )
-    render_html(
-        "<div style='overflow-x:auto;'><table class='pm-table'>"
-        "<thead><tr><th>Vértice</th><th>Plano</th><th>X (m)</th><th>Y (m)</th><th>Z (m)</th><th>Projeção 2D</th><th>No quadro</th></tr></thead>"
-        f"<tbody>{''.join(v_rows)}</tbody></table></div>"
-    )
-    if proj_res is not None:
-        proj_kind = (
-            f"polilinhas ({proj_res.edge_samples} amostras/aresta)"
-            if proj_res.uses_curved_polylines
-            else "segmentos retos (P1)"
-        )
-        st.caption(
-            f"Projeção ({proj_res.target_space}, {proj_kind}): {proj_res.valid_vertex_count}/8 vértices válidos | "
-            f"{proj_res.in_frame_vertex_count}/8 no quadro | {proj_res.drawn_edge_count}/12 arestas desenhadas "
-            f"({proj_res.clipped_edge_count} recortadas, {proj_res.invalid_edge_count} inválidas)."
-        )
-
-    st.markdown("##### Indicadores de Qualidade Dimensional e Prontidão para Recomendação")
-    readiness = meas_res.recommendation_readiness
-    if readiness is not None:
-        st.caption(
-            f"Status estruturado: `{readiness.status.value}` | "
-            f"Recomendação automática permitida: `{'Sim' if readiness.automatic_recommendation_allowed else 'Não'}` | "
-            f"Ação sugerida (Issue #7): `{readiness.suggested_operator_action}`"
-        )
-        if readiness.review_reasons:
-            st.warning("Indícios para revisão: " + " ; ".join(readiness.review_reasons))
-        st.caption(readiness.limitations_note)
-
-    iq1, iq2, iq3 = st.columns(3)
-    with iq1:
-        st.caption(
-            f"Altura assinada min/máx: {_fmt_pt_opt((qual.min_observed_height_m or 0.0) * 1000.0, 1, ' mm')} / "
-            f"{_fmt_pt_opt((qual.max_observed_height_m or 0.0) * 1000.0, 1, ' mm')}"
-        )
-    with iq2:
-        st.caption(
-            f"Pontos abaixo do plano: {qual.below_plane_count} ({format_ptbr_num(qual.below_plane_pct, 1)}%)"
-        )
-    with iq3:
-        trunc = qual.boundary_truncation or {}
-        trunc_txt = (
-            ", ".join(trunc.get("edges_touched", []))
-            if (trunc.get("touches_image_border") or trunc.get("touches_roi_border"))
-            else "sem contato com borda/ROI"
-        )
-        st.caption(
-            f"Cobertura Z: {_fmt_pt_opt(qual.object_depth_coverage_pct, 1, '%')} | Borda/ROI: {trunc_txt}"
-        )
-
-    if qual.near_extremity_ratios:
-        ext_txt = " | ".join(f"{k}: {v * 100.0:.1f}%" for k, v in qual.near_extremity_ratios.items())
-        st.caption(f"Fração de pontos próxima às extremidades da OBB: {ext_txt}")
-
-    if qual.robust_comparison is not None:
-        rc = qual.robust_comparison
-        st.markdown(
-            f"##### Comparação Diagnóstica: Extensão Observada vs Percentis (P{rc.lower_percentile:.0f}–P{rc.upper_percentile:.0f})"
-        )
-        names = ("Comprimento", "Largura", "Altura")
-        r_rows = []
-        for idx, ax_name in enumerate(names):
-            r_rows.append(
-                f"<tr><td style='font-weight:600;'>{ax_name}</td>"
-                f"<td>{format_ptbr_num(rc.observed_dimensions_cm[idx], 2)} cm</td>"
-                f"<td>{format_ptbr_num(rc.robust_dimensions_cm[idx], 2)} cm</td>"
-                f"<td>{format_ptbr_num(rc.abs_diff_mm[idx], 2)} mm</td>"
-                f"<td>{format_ptbr_num(rc.rel_diff_pct[idx], 1)}%</td></tr>"
+            st.caption(
+                f"Baseada nas dimensões estimadas da OBB 3D (contexto: `{meas.recommendation_context}` — "
+                "não constitui medição física validada)."
             )
-        render_html(
-            "<div style='overflow-x:auto;'><table class='pm-table'>"
-            "<thead><tr><th>Eixo</th><th>Observado (oficial)</th><th>Robusto (diagnóstico)</th><th>Δ (mm)</th><th>Δ (%)</th></tr></thead>"
-            f"<tbody>{''.join(r_rows)}</tbody></table></div>"
-        )
-        st.caption(rc.note)
 
-    for warn in meas_res.warnings:
-        st.warning(warn)
-
-    st.caption(qual.note_unobserved_faces)
-
-
-# ============================================================================
-# Expansor Técnico de Visão Computacional (Issues #3, #4 e #5)
-# ============================================================================
-
-
-def _render_cv_pipeline_expander(captured_pair: Optional[StereoPair], pair_label: str) -> Dict[str, Any]:
-    """Renderiza o expansor técnico e retorna os resultados consolidados para os painéis superiores."""
-    out: Dict[str, Any] = {
-        "rect_res": None,
-        "recon_res": None,
-        "meas_res": None,
-        "proj_res": None,
-        "left_annotated_bgr": None,
-        "right_display_bgr": None,
-        "display_space_label": "Retificada",
-        "error_msg": None,
-        "max_display_pts": 15000,
-    }
-    with st.expander("Processamento de visão computacional", expanded=captured_pair is not None):
-        render_html("""
-        <div style="font-size:0.82rem; color:#94A3B8; margin-bottom:0.85rem;">
-            Pipeline estéreo clássico (Issues #3, #4 e #5): Retificação epipolar → StereoSGBM → Profundidade métrica (Z) →
-            Segmentação 2D → Plano de apoio → Nuvem 3D filtrada → Bounding Box 3D alinhada ao plano → Recomendação de embalagens.
+        render_recommended_card_refactored(eff_rec.recommended, eff_rec.has_compatible)
+        st.markdown("#### Comparação com as Demais Embalagens")
+        render_comparison_table_custom(eff_rec.evaluations)
+        render_html(f"""
+        <div style="font-size: 0.75rem; color: #94A3B8; margin-top: 0.35rem; line-height: 1.4;">
+            Espaço interno útil estimado deduzindo {format_ptbr_num(eff_rec.wall_thickness)} cm por parede.
+            Margem configurada: {format_ptbr_num(eff_rec.margin_per_face)} cm por face.
+            Preços unitários de referência avulsos não incluem tarifas de postagem.
         </div>
         """)
 
-        if captured_pair is None:
-            col_t1, col_t2, col_t3 = st.columns(3)
-            with col_t1:
-                render_html(render_camera_viewport_placeholder("Imagens Retificadas", "Carregue um par local ou capture", kind="rectified"))
-            with col_t2:
-                render_html(render_camera_viewport_placeholder("Mapa de Disparidade", "Aguardando par estéreo", kind="disparity"))
-            with col_t3:
-                render_html(render_camera_viewport_placeholder("Mapa de Profundidade (Z)", "Aguardando triangulação Q", kind="pointcloud"))
-            return out
+    # Nuvem 3D interativa
+    if run.reconstruction is not None and not run.reconstruction.object_cloud_filtered.is_empty:
+        st.markdown("#### Nuvem de Pontos 3D, Bounding Box e Plano de Apoio")
+        fig_top, _ = create_point_cloud_plotly_figure(
+            primary_cloud=run.reconstruction.object_cloud_filtered,
+            primary_name="Objeto filtrado",
+            plane=run.reconstruction.plane_result.plane if run.reconstruction.plane_result.success else None,
+            show_plane=run.reconstruction.plane_result.success,
+            color_mode="height_above_plane" if run.reconstruction.plane_result.success else "rgb",
+            max_display_points=15000,
+            title="Nuvem 3D + Bounding Box 3D + Plano de Apoio (m)",
+            bounding_box=obb,
+            show_bounding_box=True,
+        )
+        st.plotly_chart(fig_top, width="stretch", key="top_cloud_3d_measured")
 
-        render_html("""
-        <div class="pm-card-subtle" style="margin-bottom: 0.75rem; border-left: 3px solid #F59E0B;">
-            <div style="font-size: 0.8rem; color: #E2E8F0; line-height: 1.4;">
-                <strong>Aviso de compatibilidade geométrica:</strong> Os mapas de retificação, disparidade e profundidade
-                dependem da compatibilidade entre a montagem física das câmeras no momento da captura e a calibração selecionada.
-                Caso as câmeras tenham sido movidas entre sessões, haverá desalinhamento epipolar vertical e perda de correspondência.
-            </div>
-        </div>
-        """)
 
-        calib_files = _list_available_calibration_files()
-        if not calib_files:
-            msg = "Nenhum arquivo de calibração (.npz) encontrado em data/calibration/."
-            st.warning(msg)
-            out["error_msg"] = msg
-            return out
+# ============================================================================
+# Expansor Técnico Organizado (10 Abas + Configurações Avançadas)
+# ============================================================================
 
-        col_cal, col_alpha, col_zd = st.columns([2.2, 1.3, 1.3])
-        with col_cal:
-            calib_options = [p.name for p in calib_files]
-            selected_calib_name = st.selectbox(
-                "Calibração estéreo (.npz):",
-                options=calib_options,
-                index=0,
-                key="cv_calib_file",
-            )
-            selected_calib_path = CALIBRATION_DIR / selected_calib_name
 
-        with col_alpha:
-            alpha_mode = st.selectbox(
-                "Parâmetro alpha (retificação):",
+def _render_advanced_cv_settings(img_width: int, img_height: int) -> bool:
+    """Renderiza configurações avançadas dos algoritmos fora do fluxo principal."""
+    with st.expander("Configurações avançadas dos algoritmos", expanded=False):
+        c1, c2, c3, c4 = st.columns(4)
+        with c1:
+            st.markdown("**Retificação e Profundidade**")
+            st.selectbox(
+                "Parâmetro alpha:",
                 options=["1.0 (preserva campo útil)", "0.5 (intermediário)", "0.0 (recorte válido)", "-1.0 (automático OpenCV)"],
                 index=0,
                 key="cv_rect_alpha_mode",
             )
-            alpha_val = float(alpha_mode.split(" ")[0])
-
-        with col_zd:
-            zero_disp = st.checkbox(
-                "CALIB_ZERO_DISPARITY",
-                value=True,
-                help="Iguala os centros principais horizontais (cx1 = cx2), tornando válida Z = fB/d.",
-                key="cv_rect_zero_disp",
-            )
-
-        with st.expander("Configurações avançadas (Retificação, SGBM e Profundidade)", expanded=False):
-            c_adv1, c_adv2, c_adv3, c_adv4 = st.columns(4)
-            with c_adv1:
-                line_step = st.slider("Espaço linhas epipolares (px):", 20, 100, 40, 10, key="cv_line_step")
-                min_depth_m = st.number_input("Profundidade mín. Z (m):", 0.05, 1.50, 0.15, 0.05, key="cv_min_z")
-                max_depth_m = st.number_input("Profundidade máx. Z (m):", 0.30, 5.00, 2.00, 0.10, key="cv_max_z")
-                use_auto_disp = st.checkbox(
-                    "Faixa SGBM pela geometria",
-                    value=True,
-                    help="Calcula minDisparity e numDisparities a partir de f_rect, baseline e limites de profundidade.",
-                    key="cv_auto_disp",
-                )
-
-            with c_adv2:
-                range_min_z = st.number_input("Z mín. busca SGBM (m):", 0.10, 1.50, 0.25, 0.05, disabled=not use_auto_disp, key="cv_rng_min_z")
-                range_max_z = st.number_input("Z máx. busca SGBM (m):", 0.30, 5.00, 1.50, 0.10, disabled=not use_auto_disp, key="cv_rng_max_z")
-                manual_min_disp = st.number_input("minDisparity manual:", -640, 640, 80, 16, disabled=use_auto_disp, key="cv_min_disp")
-                manual_num_disp = st.number_input("numDisparities manual:", 16, 640, 448, 16, disabled=use_auto_disp, key="cv_num_disp")
-
-            with c_adv3:
-                block_size = st.select_slider("blockSize (ímpar):", options=[3, 5, 7, 9, 11, 13, 15], value=7, key="cv_bs")
-                sgbm_mode = st.selectbox("Modo SGBM:", options=list(SGBM_MODES.keys()), index=list(SGBM_MODES.keys()).index("SGBM_3WAY"), key="cv_mode")
-                uniqueness_ratio = st.slider("uniquenessRatio:", 0, 30, 10, 1, key="cv_uniq")
-                disp12_max_diff = st.number_input("disp12MaxDiff:", -1, 50, 2, 1, key="cv_d12")
-
-            with c_adv4:
-                speckle_window = st.number_input("speckleWindowSize:", 0, 500, 100, 10, key="cv_spk_win")
-                speckle_range = st.number_input("speckleRange:", 0, 32, 2, 1, key="cv_spk_rng")
-                pre_filter_cap = st.slider("preFilterCap:", 1, 63, 31, 1, key="cv_prefilt")
-                use_gray = st.checkbox("Entrada em escala de cinza", value=False, key="cv_gray")
-                use_conservative_masks = st.checkbox(
-                    "Máscaras conservadoras (borda SGBM)",
-                    value=True,
-                    help="Erode as regiões válidas por (blockSize // 2) + 1 px para evitar contaminação na borda da retificação.",
-                    key="cv_cons_masks",
-                )
-                compute_lrc = st.checkbox("Avaliar LRC (flip L↔R)", value=True, key="cv_lrc_chk")
-                apply_lrc_filter = st.checkbox("Filtrar pixels reprovados no LRC", value=False, disabled=not compute_lrc, key="cv_lrc_flt")
-                lrc_thresh = st.number_input("Limiar LRC (px):", 0.5, 5.0, 1.5, 0.25, disabled=not compute_lrc, key="cv_lrc_thr")
-
-            auto_penalties = st.checkbox("Usar penalidades P1/P2 padrão (8·C·bs² / 32·C·bs²)", value=True, key="cv_auto_p")
-            p1_manual: Optional[int] = None
-            p2_manual: Optional[int] = None
-            if not auto_penalties:
-                cp1, cp2 = st.columns(2)
-                with cp1:
-                    p1_manual = int(st.number_input("P1:", min_value=0, max_value=50000, value=1176, step=50, key="cv_p1"))
-                with cp2:
-                    p2_manual = int(st.number_input("P2 (> P1):", min_value=1, max_value=200000, value=4704, step=100, key="cv_p2"))
-
-        # Validação explícita dos limites de profundidade (sem correção silenciosa)
-        if not (np.isfinite(min_depth_m) and np.isfinite(max_depth_m)) or float(min_depth_m) <= 0.0 or float(min_depth_m) >= float(max_depth_m):
-            msg = (
-                f"Limites físicos de profundidade Z inconsistentes: "
-                f"mínimo ({min_depth_m:.2f} m) deve ser > 0 e estritamente menor que o máximo ({max_depth_m:.2f} m)."
-            )
-            st.error(msg)
-            out["error_msg"] = msg
-            return out
-
-        if use_auto_disp and (
-            not (np.isfinite(range_min_z) and np.isfinite(range_max_z))
-            or float(range_min_z) <= 0.0
-            or float(range_min_z) >= float(range_max_z)
-        ):
-            msg = (
-                f"Limites de profundidade para busca SGBM inconsistentes: "
-                f"Z mín. ({range_min_z:.2f} m) deve ser > 0 e estritamente menor que Z máx. ({range_max_z:.2f} m)."
-            )
-            st.error(msg)
-            out["error_msg"] = msg
-            return out
-
-        # Controles da Issue #4 (Sessão, Segmentação, Plano de Apoio e Filtragem 3D)
-        img_h, img_w = captured_pair.left.shape[:2]
-        (
-            recon_cfg,
-            bg_pair,
-            bg_setup_id,
-            bg_calib_fp,
-            chessboard_pair,
-            save_plane_clicked,
-            active_setup_id,
-            max_display_pts,
-        ) = _render_issue4_controls(
-            img_width=img_w,
-            img_height=img_h,
-        )
-        out["max_display_pts"] = max_display_pts
-
-        # Controles da Issue #5 (Projeção da OBB e comparação robusta)
-        st.markdown("#### Bounding Box 3D e Projeção (Issue #5)")
-        c_o5_1, c_o5_2, c_o5_3, c_o5_4 = st.columns([2.0, 1.2, 1.0, 1.0])
-        with c_o5_1:
-            proj_space_label = st.selectbox(
-                "Projeção da Bounding Box 3D:",
-                options=["Imagem esquerda retificada (P1)", "Imagem esquerda original (R1ᵀ + K, D)"],
+            st.checkbox("CALIB_ZERO_DISPARITY", value=True, key="cv_rect_zero_disp")
+            st.selectbox(
+                "Espaço de projeção 3D->2D:",
+                options=["Imagem esquerda original", "Imagem esquerda retificada"],
                 index=0,
-                key="meas_proj_space",
+                key="cv_proj_space",
             )
-            use_original_proj = proj_space_label.startswith("Imagem esquerda original")
-            orig_edge_samples = st.slider(
-                "Amostras/aresta (polilinha original):",
-                min_value=16,
-                max_value=32,
-                value=24,
-                step=4,
-                disabled=not use_original_proj,
-                key="meas_orig_edge_samples",
-            )
-        out["display_space_label"] = "Original" if use_original_proj else "Retificada"
-        with c_o5_2:
-            st.markdown("<div style='height: 27px;'></div>", unsafe_allow_html=True)
-            show_obb_labels = st.checkbox("Exibir rótulos C/L/A", value=True, key="meas_show_labels")
-        with c_o5_3:
-            st.markdown("<div style='height: 27px;'></div>", unsafe_allow_html=True)
-            compute_robust = st.checkbox("Comparar percentis", value=True, key="meas_compute_robust")
-        with c_o5_4:
-            p_low = st.number_input("P inf. (%):", 0.0, 20.0, 2.0, 0.5, disabled=not compute_robust, key="meas_p_low")
-            p_high = st.number_input("P sup. (%):", 80.0, 100.0, 98.0, 0.5, disabled=not compute_robust, key="meas_p_high")
+            st.slider("Espaço linhas epipolares (px):", 20, 100, 40, 10, key="cv_line_step")
+            st.number_input("Profundidade mín. Z (m):", 0.05, 1.50, 0.15, 0.05, key="cv_min_z")
+            st.number_input("Profundidade máx. Z (m):", 0.30, 5.00, 2.00, 0.10, key="cv_max_z")
 
-        # Execução do pipeline com cache de mapas em session_state
-        if "stereo_rectifier" not in st.session_state or st.session_state["stereo_rectifier"] is None:
-            st.session_state["stereo_rectifier"] = StereoRectifier()
-        rectifier: StereoRectifier = st.session_state["stereo_rectifier"]
+        with c2:
+            st.markdown("**StereoSGBM**")
+            auto_d = st.checkbox("Faixa SGBM automática", value=True, key="cv_auto_disp")
+            st.number_input("Z mín. busca SGBM (m):", 0.10, 1.50, 0.25, 0.05, disabled=not auto_d, key="cv_rng_min_z")
+            st.number_input("Z máx. busca SGBM (m):", 0.30, 5.00, 1.50, 0.10, disabled=not auto_d, key="cv_rng_max_z")
+            st.number_input("minDisparity manual:", -640, 640, 80, 16, disabled=auto_d, key="cv_min_disp")
+            st.number_input("numDisparities manual:", 16, 640, 448, 16, disabled=auto_d, key="cv_num_disp")
+            st.select_slider("blockSize:", options=[3, 5, 7, 9, 11, 13, 15], value=7, key="cv_bs")
+            st.selectbox("Modo SGBM:", options=list(SGBM_MODES.keys()), index=list(SGBM_MODES.keys()).index("SGBM_3WAY"), key="cv_mode")
+            st.slider("uniquenessRatio:", 0, 30, 10, 1, key="cv_uniq")
+            st.number_input("disp12MaxDiff:", -1, 50, 2, 1, key="cv_d12")
+            st.number_input("speckleWindowSize:", 0, 500, 100, 10, key="cv_spk_win")
+            st.number_input("speckleRange:", 0, 32, 2, 1, key="cv_spk_rng")
+            st.slider("preFilterCap:", 1, 63, 31, 1, key="cv_prefilt")
+            st.checkbox("Escala de cinza", value=False, key="cv_gray")
+            st.checkbox("Máscaras conservadoras", value=True, key="cv_cons_masks")
+            lrc_chk = st.checkbox("Avaliar LRC (flip L<->R)", value=True, key="cv_lrc_chk")
+            st.checkbox("Filtrar LRC", value=False, disabled=not lrc_chk, key="cv_lrc_flt")
+            st.number_input("Limiar LRC (px):", 0.5, 5.0, 1.5, 0.25, disabled=not lrc_chk, key="cv_lrc_thr")
+            auto_p = st.checkbox("Penalidades P1/P2 padrão", value=True, key="cv_auto_p")
+            if not auto_p:
+                st.number_input("P1:", 0, 50000, 1176, 50, key="cv_p1")
+                st.number_input("P2 (> P1):", 1, 200000, 4704, 100, key="cv_p2")
 
-        try:
-            calib = StereoCalibrationResult.load(selected_calib_path)
-            rect_cfg = RectificationConfig(alpha=alpha_val, zero_disparity=zero_disp)
-            rect_res: RectificationResult = rectifier.rectify_stereo_pair(captured_pair, calib, config=rect_cfg)
-            maps = rect_res.maps
-            out["rect_res"] = rect_res
-            out["right_display_bgr"] = (
-                captured_pair.right if use_original_proj else rect_res.right_rectified
-            )
+        with c3:
+            st.markdown("**Segmentação 2D e RANSAC**")
+            st.checkbox("Usar ROI manual", value=False, key="rec_use_roi")
+            st.number_input("ROI x (px):", 0, max(0, img_width - 1), img_width // 4, 10, key="rec_roi_x")
+            st.number_input("ROI y (px):", 0, max(0, img_height - 1), img_height // 4, 10, key="rec_roi_y")
+            st.number_input("ROI largura (px):", 10, max(10, img_width), max(20, img_width // 2), 10, key="rec_roi_w")
+            st.number_input("ROI altura (px):", 10, max(10, img_height), max(20, img_height // 2), 10, key="rec_roi_h")
+            st.slider("Limiar dif. fundo:", 5, 100, 22, 1, key="rec_diff_thr")
+            st.checkbox("Otsu automático", value=False, key="rec_use_otsu")
+            st.slider("HSV V mínimo:", 10, 200, 60, 5, key="rec_hsv_v")
+            st.slider("HSV S mínimo:", 10, 200, 50, 5, key="rec_hsv_s")
+            st.selectbox("Seleção componente:", options=list(COMPONENT_SELECTION_MODES), index=0, key="rec_comp_sel")
+            st.select_slider("Abertura morfológica:", options=[0, 3, 5, 7, 9, 11], value=5, key="rec_morph_open")
+            st.select_slider("Fechamento morfológico:", options=[0, 3, 5, 7, 9, 11, 15], value=9, key="rec_morph_close")
+            st.number_input("Área mín. (px):", 50, 50000, 500, 100, key="rec_min_area")
+            st.number_input("RANSAC limiar (mm):", 1.0, 50.0, 8.0, 1.0, key="rec_ransac_thr")
+            st.number_input("RANSAC iterações:", 100, 5000, 1000, 100, key="rec_ransac_iters")
+            st.number_input("RANSAC mín. inliers:", 20, 10000, 300, 50, key="rec_ransac_inl")
+            st.checkbox("Evitar face do objeto no RANSAC", value=True, key="rec_reject_face")
 
-            if use_auto_disp:
-                range_est = estimate_disparity_range(
-                    maps,
-                    min_depth_m=float(range_min_z),
-                    max_depth_m=float(range_max_z),
-                    max_num_disparities=512,
-                )
-                eff_min_disp = range_est.min_disparity
-                eff_num_disp = range_est.num_disparities
-            else:
-                range_est = None
-                eff_min_disp = int(manual_min_disp)
-                eff_num_disp = int(manual_num_disp)
+        with c4:
+            st.markdown("**Filtragem 3D e Visualização**")
+            st.checkbox("Remover pontos do plano", value=True, key="rec_rm_plane")
+            st.number_input("Margem plano (mm):", 1.0, 50.0, 8.0, 1.0, key="rec_plane_rm_mm")
+            st.checkbox("Rejeitar abaixo do plano", value=True, key="rec_rej_below")
+            st.number_input("Tolerância abaixo (mm):", 0.0, 30.0, 5.0, 1.0, key="rec_below_tol_mm")
+            st.checkbox("Filtro SOR", value=True, key="rec_enable_sor")
+            st.number_input("SOR k vizinhos:", 4, 100, 20, 2, key="rec_sor_k")
+            st.number_input("SOR std_ratio:", 0.5, 6.0, 2.5, 0.25, key="rec_sor_std")
+            st.checkbox("Preservar extremidades", value=True, key="rec_preserve_ext")
+            st.checkbox("Remover pequenos clusters", value=True, key="rec_enable_clust")
+            st.number_input("Raio cluster (mm):", 3.0, 100.0, 15.0, 1.0, key="rec_clust_rad_mm")
+            st.number_input("Mín. pts cluster:", 5, 1000, 30, 5, key="rec_min_clust")
+            st.number_input("Máx. pontos Plotly:", 2000, 50000, 15000, 1000, key="rec_max_disp")
 
-            sgbm_cfg = SGBMConfig(
-                min_disparity=eff_min_disp,
-                num_disparities=eff_num_disp,
-                block_size=int(block_size),
-                p1=p1_manual,
-                p2=p2_manual,
-                disp12_max_diff=int(disp12_max_diff),
-                uniqueness_ratio=int(uniqueness_ratio),
-                speckle_window_size=int(speckle_window),
-                speckle_range=int(speckle_range),
-                pre_filter_cap=int(pre_filter_cap),
-                mode=sgbm_mode,
-                use_grayscale=bool(use_gray),
-                use_conservative_masks=bool(use_conservative_masks),
-                compute_lrc=bool(compute_lrc),
-                apply_lrc_filter=bool(apply_lrc_filter and compute_lrc),
-                lrc_max_diff_px=float(lrc_thresh),
-            )
-            disp_res: DisparityResult = compute_disparity(
-                rect_res.left_rectified,
-                rect_res.right_rectified,
-                config=sgbm_cfg,
-                valid_mask_left=rect_res.valid_mask_left,
-                valid_mask_right=rect_res.valid_mask_right,
-            )
+        return st.button("Aplicar configurações avançadas e reprocessar", key="apply_adv_reprocess_btn")
 
-            depth_cfg = DepthConfig(
-                min_depth_m=float(min_depth_m),
-                max_depth_m=float(max_depth_m),
-            )
-            depth_res: DepthResult = estimate_depth(disp_res, maps, config=depth_cfg)
 
-            board_align = evaluate_pair_chessboard_alignment(
-                captured_pair.left,
-                captured_pair.right,
-                calib,
-                maps,
-                pair_id=pair_label,
-            )
-        except Exception as exc:
-            msg = f"Falha no processamento estéreo: {exc}"
-            st.error(msg)
-            out["error_msg"] = msg
-            return out
+def _render_technical_details_expander(
+    run: Optional[PipelineRunBundle],
+    session: PhysicalSessionState,
+    calibration: Optional[StereoCalibrationResult],
+    img_width: int,
+    img_height: int,
+) -> bool:
+    """Renderiza expansor técnico organizado em 10 abas coerentes e configurações avançadas."""
+    reprocess_requested = False
+    with st.expander("Detalhes técnicos e diagnósticos", expanded=False):
+        reprocess_requested = _render_advanced_cv_settings(img_width, img_height)
 
-        # Execução do pipeline da Issue #4 + Issue #5
-        recon_res: Optional[ReconstructionResult] = None
-        meas_res: Optional[MeasurementResult] = None
-        proj_res: Optional[BoundingBoxProjectionResult] = None
-        recon_error_msg: Optional[str] = None
-        try:
-            recon_cfg.bounds = PointCloudBounds(
-                z_min_m=float(min_depth_m),
-                z_max_m=float(max_depth_m),
-            )
-            bg_rect_res: Optional[RectificationResult] = None
-            bg_depth_res: Optional[DepthResult] = None
-            if bg_pair is not None:
-                bg_rect_res = rectifier.rectify_stereo_pair(bg_pair, calib, config=rect_cfg)
-                if recon_cfg.plane_method == "ransac":
-                    bg_disp_res = compute_disparity(
-                        bg_rect_res.left_rectified,
-                        bg_rect_res.right_rectified,
-                        config=sgbm_cfg,
-                        valid_mask_left=bg_rect_res.valid_mask_left,
-                        valid_mask_right=bg_rect_res.valid_mask_right,
-                    )
-                    bg_depth_res = estimate_depth(bg_disp_res, bg_rect_res.maps, config=depth_cfg)
+        if run is None:
+            st.info("Execute uma medição (Etapa 4) para inspecionar os dados técnicos de cada estágio do pipeline.")
+            return reprocess_requested
 
-            known_incompat: List[str] = []
-            if board_align is not None and board_align.median_abs_dy_px > 3.0:
-                known_incompat.append(
-                    f"Desalinhamento epipolar elevado no par atual (mediana |yL-yR|={board_align.median_abs_dy_px:.2f} px > 3,0 px)."
-                )
-
-            recon_res = run_reconstruction_pipeline(
-                rect_result=rect_res,
-                depth_result=depth_res,
-                config=recon_cfg,
-                calibration=calib,
-                background_rect_result=bg_rect_res,
-                background_depth_result=bg_depth_res,
-                chessboard_pair=chessboard_pair,
-                saved_plane_path=PLANE_REFERENCE_DEFAULT_PATH,
-                expected_setup_id=active_setup_id or None,
-                current_setup_id=active_setup_id or None,
-                background_setup_id=bg_setup_id,
-                background_calibration_fingerprint=bg_calib_fp,
-                known_incompatibilities=known_incompat,
-                require_physical_table_reference=True,
-            )
-
-            if save_plane_clicked:
-                if recon_res.plane_result.success and recon_res.plane_result.method == "chessboard":
-                    if not recon_cfg.chessboard_plane.confirmed_resting_on_table:
-                        st.error("Confirme explicitamente que o tabuleiro estava apoiado sobre a mesa antes de salvar.")
-                    elif not active_setup_id:
-                        st.error("Informe o identificador de sessão (setup_id) antes de salvar a referência.")
-                    else:
-                        ref = create_plane_reference(
-                            recon_res.plane_result,
-                            calibration=calib,
-                            maps=maps,
-                            setup_id=active_setup_id,
-                            source_pair_id=str(st.session_state.get("rec_cb_pair_id", "chessboard")),
-                            confirmed_resting_on_table=True,
-                            reference_usage=PLANE_REFERENCE_USAGE_PHYSICAL,
-                        )
-                        saved_path = save_plane_reference(ref, PLANE_REFERENCE_DEFAULT_PATH)
-                        st.success(f"Referência física do plano salva em `{saved_path}` (sessão `{active_setup_id}`).")
-                else:
-                    st.error(
-                        recon_res.plane_result.failure_reason
-                        or "Não foi possível salvar: estimação do plano pelo tabuleiro falhou."
-                    )
-
-            meas_cfg = MeasurementConfig(
-                compute_robust_comparison=bool(compute_robust),
-                robust_lower_percentile=float(p_low),
-                robust_upper_percentile=float(p_high),
-            )
-            pkg_params = PackagingParams(
-                margin_per_face_cm=float(st.session_state.get("margin_per_face", DEFAULT_MARGIN_PER_FACE)),
-                wall_thickness_cm=float(st.session_state.get("wall_thickness", DEFAULT_WALL_THICKNESS)),
-                min_occupancy_threshold_pct=float(
-                    st.session_state.get("min_occupancy_threshold", DEFAULT_MIN_OCCUPANCY_THRESHOLD)
-                ),
-            )
-            meas_res = measure_object_from_reconstruction(
-                reconstruction=recon_res,
-                measurement_config=meas_cfg,
-                packaging_params=pkg_params,
-                run_recommendation=True,
-                is_synthetic=False,
-                is_offline_diagnostic=True,
-            )
-
-            if meas_res.success and meas_res.bounding_box is not None:
-                if use_original_proj:
-                    proj_res = project_bounding_box_to_original_left(
-                        obb=meas_res.bounding_box,
-                        R1=maps.R1,
-                        K_left=calib.left_camera.camera_matrix,
-                        D_left=calib.left_camera.dist_coeffs,
-                        image_size=maps.image_size,
-                        edge_samples=int(orig_edge_samples),
-                    )
-                    base_left = captured_pair.left
-                else:
-                    proj_res = project_bounding_box_to_rectified_left(
-                        obb=meas_res.bounding_box,
-                        P1=maps.P1,
-                        image_size=maps.image_size,
-                    )
-                    base_left = rect_res.left_rectified
-
-                out["left_annotated_bgr"] = render_bounding_box_projection(
-                    image_bgr=base_left,
-                    obb=meas_res.bounding_box,
-                    projection=proj_res,
-                    show_labels=bool(show_obb_labels),
-                    tag_text="OBB 3D (Nao validado fisicamente)",
-                )
-
-            out["recon_res"] = recon_res
-            out["meas_res"] = meas_res
-            out["proj_res"] = proj_res
-        except Exception as exc:
-            recon_error_msg = f"Falha na reconstrução/medição 3D: {exc}"
-            out["error_msg"] = recon_error_msg
-
-        if range_est is not None and range_est.clipped_to_max_range and range_est.clipping_warning:
-            st.warning(range_est.clipping_warning)
-
-        if board_align is not None and board_align.median_abs_dy_px > 3.0:
-            st.warning(
-                f"Desalinhamento epipolar elevado detectado no tabuleiro deste par "
-                f"(mediana |y_left - y_right| = {format_ptbr_num(board_align.median_abs_dy_px, 2)} px). "
-                "Isso indica provável movimentação física das câmeras entre a sessão desta captura e a calibração carregada."
-            )
-
-        sub_orig, sub_epi, sub_disp, sub_depth, sub_seg, sub_cloud, sub_obb, sub_qual, sub_diag = st.tabs([
-            "Originais e Retificadas",
-            "Alinhamento Epipolar",
-            "Mapa de Disparidade",
-            "Mapa de Profundidade (Z)",
-            "Segmentação do Objeto",
-            "Nuvem 3D e Plano",
-            "Bounding Box 3D (Issue #5)",
-            "Qualidade da Reconstrução",
-            "Métricas de Diagnóstico",
-        ])
-
-        with sub_orig:
-            st.caption(f"Par ativo: {pair_label} | Mapas em cache: {'Sim (reutilizados)' if rect_res.was_cached else 'Não (recalculados)'}")
-            c_o1, c_o2 = st.columns(2)
-            with c_o1:
-                st.image(cv2.cvtColor(captured_pair.left, cv2.COLOR_BGR2RGB), caption="Original — Esquerda", width="stretch")
-                st.image(cv2.cvtColor(rect_res.left_rectified, cv2.COLOR_BGR2RGB), caption=f"Retificada — Esquerda (área válida: {format_ptbr_num(maps.valid_area_left_pct, 1)}%)", width="stretch")
-            with c_o2:
-                st.image(cv2.cvtColor(captured_pair.right, cv2.COLOR_BGR2RGB), caption="Original — Direita", width="stretch")
-                st.image(cv2.cvtColor(rect_res.right_rectified, cv2.COLOR_BGR2RGB), caption=f"Retificada — Direita (área válida: {format_ptbr_num(maps.valid_area_right_pct, 1)}%)", width="stretch")
-
-        with sub_epi:
-            epi_vis = create_epipolar_comparison_image(
-                rect_res.left_rectified,
-                rect_res.right_rectified,
-                line_step_px=int(line_step),
-                draw_roi=True,
-                roi_left=maps.roi_left,
-                roi_right=maps.roi_right,
-            )
-            st.image(cv2.cvtColor(epi_vis, cv2.COLOR_BGR2RGB), caption="Comparação lado a lado com linhas horizontais epipolares e ROIs válidas", width="stretch")
-            if board_align is not None:
-                ea1, ea2, ea3, ea4 = st.columns(4)
-                with ea1:
-                    render_html(render_metric_card("Média |yL - yR|", f"{format_ptbr_num(board_align.mean_abs_dy_px, 3)} px", "cantos do tabuleiro"))
-                with ea2:
-                    render_html(render_metric_card("Mediana |yL - yR|", f"{format_ptbr_num(board_align.median_abs_dy_px, 3)} px", f"{board_align.corners_in_frame_both}/{board_align.total_corners} no quadro"))
-                with ea3:
-                    render_html(render_metric_card("P95 |yL - yR|", f"{format_ptbr_num(board_align.p95_abs_dy_px, 3)} px", "95º percentil"))
-                with ea4:
-                    render_html(render_metric_card("Máximo |yL - yR|", f"{format_ptbr_num(board_align.max_abs_dy_px, 3)} px", "pior canto"))
-            else:
-                st.info("Tabuleiro 9×6 não detectado neste par; inspeção visual disponível pelas linhas horizontais acima.")
-
-        with sub_disp:
-            disp_vis = render_disparity_visualization(disp_res.disparity_px, disp_res.valid_mask)
-            st.image(cv2.cvtColor(disp_vis, cv2.COLOR_BGR2RGB), caption="Mapa de disparidade StereoSGBM (escala em pixels; cinza escuro = sem correspondência)", width="stretch")
-            ds = disp_res.stats_full
-            ds_search = disp_res.stats_searchable
-            disp_sub = (
-                f"{format_ptbr_num(ds_search.valid_pct_reference, 1)}% da região pesquisável"
-                if ds_search is not None
-                else f"{format_ptbr_num(ds.valid_pct_reference, 1)}% da área retificada"
-            )
-            d1, d2, d3, d4 = st.columns(4)
-            with d1:
-                render_html(render_metric_card("Disparidades válidas", f"{format_ptbr_num(ds.valid_pct_total, 1)}%", disp_sub))
-            with d2:
-                render_html(render_metric_card("Mediana (d)", _fmt_pt_opt(ds.median_px, 1, " px"), f"média: {_fmt_pt_opt(ds.mean_px, 1, ' px')}"))
-            with d3:
-                render_html(render_metric_card("Faixa P05–P95", f"{_fmt_pt_opt(ds.p05_px, 1)} – {_fmt_pt_opt(ds.p95_px, 1)} px", f"busca: [{sgbm_cfg.min_disparity}, {sgbm_cfg.min_disparity + sgbm_cfg.num_disparities})"))
-            with d4:
-                if disp_res.lrc_result is not None:
-                    lrc = disp_res.lrc_result
-                    render_html(render_metric_card("Consistência LRC", f"{format_ptbr_num(lrc.consistent_ratio_pct, 1)}%", f"med |Δd|: {_fmt_pt_opt(lrc.median_abs_diff_px, 2, ' px')}"))
-                else:
-                    render_html(render_metric_card("Consistência LRC", "Desativada", "habilite nas opções avançadas"))
-
-        with sub_depth:
-            depth_vis = render_depth_visualization(
-                depth_res.depth_z_m,
-                depth_res.valid_mask,
-                min_depth_m=depth_cfg.min_depth_m,
-                max_depth_m=depth_cfg.max_depth_m,
-            )
-            st.image(cv2.cvtColor(depth_vis, cv2.COLOR_BGR2RGB), caption="Mapa de profundidade métrica Z via matriz Q (unidades em metros; cinza escuro = inválido/NaN)", width="stretch")
-            zs = depth_res.stats_full
-            zs_search = depth_res.stats_searchable
-            z_sub = (
-                f"{format_ptbr_num(zs_search.valid_pct_reference, 1)}% da região pesquisável"
-                if zs_search is not None
-                else f"{format_ptbr_num(zs.valid_pct_reference, 1)}% da área retificada"
-            )
-            z1, z2, z3, z4 = st.columns(4)
-            with z1:
-                render_html(render_metric_card("Profundidade válida", f"{format_ptbr_num(zs.valid_pct_total, 1)}%", z_sub))
-            with z2:
-                render_html(render_metric_card("Mediana Z", _fmt_pt_opt(zs.median_m, 3, " m"), f"dist. euclidiana med: {_fmt_pt_opt(zs.euclidean_median_m, 3, ' m')}"))
-            with z3:
-                render_html(render_metric_card("Faixa P05–P95 (Z)", f"{_fmt_pt_opt(zs.p05_m, 3)} – {_fmt_pt_opt(zs.p95_m, 3)} m", f"limites: [{format_ptbr_num(depth_cfg.min_depth_m, 2)}; {format_ptbr_num(depth_cfg.max_depth_m, 2)}] m"))
-            with z4:
-                render_html(render_metric_card("Mín / Máx Z", f"{_fmt_pt_opt(zs.min_m, 3)} / {_fmt_pt_opt(zs.max_m, 3)} m", "referencial retificado esquerdo"))
-
-            st.caption(
-                f"Equação projetiva ativa: `{depth_res.formula_metadata.formula_description}`. "
-                "Nota: Z é a coordenada ao longo do eixo óptico retificado, distinta da distância euclidiana radial r = √(X²+Y²+Z²)."
-            )
-
-        _render_issue4_tabs(
-            sub_seg=sub_seg,
-            sub_cloud=sub_cloud,
-            sub_obb=sub_obb,
-            sub_qual=sub_qual,
-            rect_res=rect_res,
-            recon_res=recon_res,
-            meas_res=meas_res,
-            proj_res=proj_res,
-            recon_error_msg=recon_error_msg,
-            max_display_points=max_display_pts,
+        tabs = st.tabs(
+            [
+                "Calibração e Geometria",
+                "Retificação",
+                "Disparidade",
+                "Profundidade",
+                "Segmentação",
+                "Plano de Apoio",
+                "Reconstrução e Filtragem",
+                "Bounding Box",
+                "Qualidade Dimensional",
+                "Tempos de Processamento",
+            ]
         )
 
-        with sub_diag:
-            st.markdown("#### Parâmetros Geométricos e Desempenho")
-            m1, m2, m3, m4 = st.columns(4)
-            with m1:
-                render_html(render_metric_card("Foco retificado", f"{format_ptbr_num(maps.focal_length_px, 1)} px", f"baseline: {format_ptbr_num(maps.baseline_rect_m * 100.0, 2)} cm"))
-            with m2:
-                render_html(
-                    render_metric_card(
-                        "Região pesquisável SGBM",
-                        f"{_fmt_pt_opt(disp_res.searchable_area_pct, 1, '%')}",
-                        f"margem borda: {disp_res.border_margin_px} px | Δcx: {format_ptbr_num(maps.principal_point_delta_x, 1)} px",
-                    )
-                )
-            with m3:
-                render_html(
-                    render_metric_card(
-                        "Sobrep. mesma coord. (d=0)",
-                        f"{format_ptbr_num(maps.valid_overlap_mask_pct, 1)}%",
-                        f"common ROI: {format_ptbr_num(maps.common_roi_area_pct, 1)}% | linhas: {format_ptbr_num(maps.epipolar_row_overlap_pct, 1)}%",
-                    )
-                )
-            with m4:
-                total_ms = rect_res.remap_time_ms + disp_res.compute_time_ms + disp_res.lrc_time_ms + depth_res.compute_time_ms
-                render_html(render_metric_card("Tempo pipeline", f"{format_ptbr_num(total_ms, 1)} ms", f"SGBM: {format_ptbr_num(disp_res.compute_time_ms, 1)} ms"))
+        # 1. Calibração e Geometria
+        with tabs[0]:
+            st.markdown("#### Calibração e Geometria Estéreo")
+            if calibration is not None:
+                c1, c2, c3, c4 = st.columns(4)
+                with c1:
+                    render_html(render_metric_card("Classificação", get_calibration_classification_label(session.calibration_status), session.calibration_name or ""))
+                with c2:
+                    render_html(render_metric_card("RMS Estéreo", f"{format_ptbr_num(calibration.stereo_rms, 3)} px", f"Esq={format_ptbr_num(calibration.left_camera.rms, 3)} | Dir={format_ptbr_num(calibration.right_camera.rms, 3)}"))
+                with c3:
+                    render_html(render_metric_card("Baseline", f"{format_ptbr_num(calibration.baseline_cm, 2)} cm", f"||T|| = {format_ptbr_num(calibration.baseline_meters, 4)} m"))
+                with c4:
+                    render_html(render_metric_card("Erro Epipolar Médio", f"{format_ptbr_num(calibration.mean_epipolar_error, 3)} px", f"P95: {format_ptbr_num(calibration.p95_epipolar_error, 3)} px"))
+            st.json(run.session_snapshot)
 
-            st.markdown("#### Configuração Efetiva e Matriz Q")
-            col_q, col_cfg = st.columns(2)
-            with col_q:
+        # 2. Retificação
+        with tabs[1]:
+            st.markdown("#### Retificação Epipolar")
+            if run.rectification is None:
+                st.warning("Retificação indisponível.")
+            else:
+                rect_res = run.rectification
+                maps = rect_res.maps
+                epi_cmp = create_epipolar_comparison_image(
+                    rect_res.left_rectified,
+                    rect_res.right_rectified,
+                    line_step_px=int(st.session_state.get("cv_line_step", 40)),
+                )
+                st.image(cv2.cvtColor(epi_cmp, cv2.COLOR_BGR2RGB), caption="Par retificado com linhas epipolares", width="stretch")
+                r1, r2, r3, r4 = st.columns(4)
+                with r1:
+                    render_html(render_metric_card("Foco retificado", f"{format_ptbr_num(maps.focal_length_px, 1)} px", f"alpha={format_ptbr_num(maps.alpha, 2)}"))
+                with r2:
+                    render_html(render_metric_card("Sobrep. válida (d=0)", f"{format_ptbr_num(maps.valid_overlap_mask_pct, 1)}%", f"ROI comum: {format_ptbr_num(maps.common_roi_area_pct, 1)}%"))
+                with r3:
+                    render_html(render_metric_card("Δcx", f"{format_ptbr_num(maps.principal_point_delta_x, 2)} px", f"zero_disp={maps.zero_disparity}"))
+                with r4:
+                    render_html(render_metric_card("Cache retificação", "Sim" if rect_res.was_cached else "Não", f"tempo: {format_ptbr_num(rect_res.remap_time_ms, 1)} ms"))
+                if calibration is not None:
+                    try:
+                        align = evaluate_pair_chessboard_alignment(
+                            run.pair.left,
+                            run.pair.right,
+                            calibration,
+                            maps,
+                        )
+                        if align is not None:
+                            st.caption(
+                                f"Alinhamento epipolar no tabuleiro ({align.total_corners} cantos): "
+                                f"|Δy| mediano={format_ptbr_num(align.median_abs_dy_px, 3)} px | P95={format_ptbr_num(align.p95_abs_dy_px, 3)} px"
+                            )
+                    except Exception:
+                        pass
                 st.code(np.array2string(maps.Q, precision=4, suppress_small=True), language="text")
-            with col_cfg:
-                cfg_lines = [
-                    f"Calibração: {selected_calib_name} (RMS estéreo={calib.stereo_rms:.3f} px, epi={calib.mean_epipolar_error:.3f} px)",
-                    f"Retificação: alpha={maps.alpha:.2f}, CALIB_ZERO_DISPARITY={maps.zero_disparity}, cache={'sim' if rect_res.was_cached else 'não'}",
-                    f"SGBM: mode={disp_res.resolved_mode_name}, minD={sgbm_cfg.min_disparity}, numD={sgbm_cfg.num_disparities}, bs={sgbm_cfg.block_size}",
-                    f"Penalidades: P1={disp_res.resolved_p1}, P2={disp_res.resolved_p2}, uniq={sgbm_cfg.uniqueness_ratio}, disp12MaxDiff={sgbm_cfg.disp12_max_diff}",
-                    f"Rejeições Z: não-finitos={depth_res.rejected_non_finite_count}, não-físicos={depth_res.rejected_non_physical_count}",
-                ]
-                if range_est is not None:
-                    cfg_lines.append(
-                        f"Estimativa faixa Z [{range_est.min_depth_m:.2f}; {range_est.max_depth_m:.2f}]m -> d=[{range_est.raw_d_min_px:.1f}; {range_est.raw_d_max_px:.1f}] px"
-                    )
-                st.code("\n".join(cfg_lines), language="text")
 
-    return out
+        # 3. Disparidade
+        with tabs[2]:
+            st.markdown("#### Mapa de Disparidade (StereoSGBM)")
+            if run.disparity is None:
+                st.warning("Disparidade indisponível.")
+            else:
+                disp_res = run.disparity
+                disp_vis = render_disparity_visualization(
+                    disp_res.disparity_px,
+                    disp_res.valid_mask,
+                )
+                st.image(cv2.cvtColor(disp_vis, cv2.COLOR_BGR2RGB), caption="Disparidade em pixels", width="stretch")
+                ds = disp_res.stats_full
+                d1, d2, d3, d4 = st.columns(4)
+                with d1:
+                    render_html(render_metric_card("Disparidade válida", f"{format_ptbr_num(ds.valid_pct_total, 1)}%", f"pesquisável: {_fmt_pt_opt(disp_res.searchable_area_pct, 1, '%')}"))
+                with d2:
+                    render_html(render_metric_card("Mediana d", _fmt_pt_opt(ds.median_px, 1, " px"), f"média: {_fmt_pt_opt(ds.mean_px, 1, ' px')}"))
+                with d3:
+                    render_html(render_metric_card("Faixa P05–P95", f"{_fmt_pt_opt(ds.p05_px, 1)} – {_fmt_pt_opt(ds.p95_px, 1)} px", f"minD={disp_res.config.min_disparity} | numD={disp_res.config.num_disparities}"))
+                with d4:
+                    lrc_str = f"{format_ptbr_num(disp_res.lrc.pass_pct_of_valid, 1)}%" if disp_res.lrc is not None else "Desativado"
+                    render_html(render_metric_card("Consistência LRC", lrc_str, f"modo: {disp_res.resolved_mode_name}"))
+
+        # 4. Profundidade
+        with tabs[3]:
+            st.markdown("#### Mapa de Profundidade Métrica (Z via Matriz Q)")
+            if run.depth is None:
+                st.warning("Profundidade indisponível.")
+            else:
+                depth_res = run.depth
+                depth_vis = render_depth_visualization(
+                    depth_res.depth_z_m,
+                    depth_res.valid_mask,
+                    min_depth_m=depth_res.config.min_depth_m,
+                    max_depth_m=depth_res.config.max_depth_m,
+                )
+                st.image(cv2.cvtColor(depth_vis, cv2.COLOR_BGR2RGB), caption="Profundidade Z (metros)", width="stretch")
+                zs = depth_res.stats_full
+                z1, z2, z3, z4 = st.columns(4)
+                with z1:
+                    render_html(render_metric_card("Profundidade válida", f"{format_ptbr_num(zs.valid_pct_total, 1)}%", f"rejeitados Z: {depth_res.rejected_non_physical_count}"))
+                with z2:
+                    render_html(render_metric_card("Mediana Z", _fmt_pt_opt(zs.median_m, 3, " m"), f"dist. euclidiana: {_fmt_pt_opt(zs.euclidean_median_m, 3, ' m')}"))
+                with z3:
+                    render_html(render_metric_card("Faixa P05–P95 (Z)", f"{_fmt_pt_opt(zs.p05_m, 3)} – {_fmt_pt_opt(zs.p95_m, 3)} m", ""))
+                with z4:
+                    render_html(render_metric_card("Mín / Máx Z", f"{_fmt_pt_opt(zs.min_m, 3)} / {_fmt_pt_opt(zs.max_m, 3)} m", ""))
+
+        # 5. Segmentação
+        with tabs[4]:
+            st.markdown("#### Segmentação 2D (Visual vs Profundidade Válida)")
+            if run.reconstruction is None or run.rectification is None:
+                st.warning("Segmentação indisponível.")
+            else:
+                seg = run.reconstruction.segmentation
+                cs1, cs2, cs3 = st.columns(3)
+                with cs1:
+                    st.image(cv2.cvtColor(render_segmentation_mask_image(seg), cv2.COLOR_BGR2RGB), caption="Máscara visual", width="stretch")
+                with cs2:
+                    st.image(cv2.cvtColor(render_segmentation_overlay(run.rectification.left_rectified, seg), cv2.COLOR_BGR2RGB), caption="Sobreposição na retificada", width="stretch")
+                with cs3:
+                    st.image(cv2.cvtColor(render_visual_vs_depth_mask(seg), cv2.COLOR_BGR2RGB), caption="Visual vs Z válido", width="stretch")
+                st.caption(
+                    f"Estratégia: `{seg.strategy_used}` | Área visual: `{seg.visual_area_px} px` | "
+                    f"Cobertura Z no objeto: `{_fmt_pt_opt(seg.depth_coverage_pct, 1, '%')}` | "
+                    f"Componentes: `{len(seg.components)}` | Ambígua: `{seg.is_ambiguous}`"
+                )
+
+        # 6. Plano de Apoio
+        with tabs[5]:
+            st.markdown("#### Estimação e Validação do Plano de Apoio")
+            if run.reconstruction is None:
+                st.warning("Dados do plano indisponíveis.")
+            else:
+                pr = run.reconstruction.plane_result
+                if pr.success and pr.plane is not None and pr.residuals is not None:
+                    nx, ny, nz = pr.plane.normal
+                    st.code(
+                        f"Método: {pr.method} | Qualidade: {pr.quality_status} | Inliers: {pr.points_used}\n"
+                        f"Equação: {nx:+.4f}*X {ny:+.4f}*Y {nz:+.4f}*Z + ({pr.plane.d:+.4f}) = 0 (m)\n"
+                        f"Resíduos: RMSE={format_ptbr_num(pr.residuals.rmse_m * 1000, 3)} mm | Máx={format_ptbr_num(pr.residuals.max_abs_m * 1000, 3)} mm",
+                        language="text",
+                    )
+                else:
+                    st.warning(pr.failure_reason or "Plano de apoio não disponível.")
+                if run.reconstruction.plane_compatibility is not None:
+                    pc = run.reconstruction.plane_compatibility
+                    st.caption(f"Compatibilidade da referência: `{pc.status}` | compatível=`{pc.compatible}`")
+
+        # 7. Reconstrução e Filtragem
+        with tabs[6]:
+            st.markdown("#### Reconstrução 3D e Filtragem")
+            if run.reconstruction is None:
+                st.warning("Reconstrução indisponível.")
+            else:
+                recon = run.reconstruction
+                rows_html = []
+                for step in recon.filter_result.steps:
+                    rows_html.append(
+                        f"<tr><td><b>{html.escape(step.step_name)}</b></td>"
+                        f"<td>{'Ativa' if step.enabled else 'Inativa'}</td>"
+                        f"<td>{step.input_count}</td><td>{step.output_count}</td>"
+                        f"<td>{step.removed_count} ({format_ptbr_num(step.removed_pct, 1)}%)</td>"
+                        f"<td style='color:#94A3B8; font-size:0.8rem;'>{html.escape(step.details)}</td></tr>"
+                    )
+                render_html(
+                    "<div style='overflow-x:auto;'><table class='pm-table'>"
+                    "<thead><tr><th>Etapa</th><th>Estado</th><th>Entrada</th><th>Saída</th><th>Removidos</th><th>Detalhes</th></tr></thead>"
+                    f"<tbody>{''.join(rows_html)}</tbody></table></div>"
+                )
+                if not recon.object_cloud_filtered.is_empty:
+                    fig_cmp, _ = create_point_cloud_plotly_figure(
+                        primary_cloud=recon.object_cloud_filtered,
+                        primary_name="Objeto filtrado",
+                        secondary_cloud=recon.object_cloud_raw,
+                        secondary_name="Objeto bruto",
+                        plane=recon.plane_result.plane if recon.plane_result.success else None,
+                        show_plane=recon.plane_result.success,
+                        color_mode="rgb",
+                        max_display_points=15000,
+                        title="Comparação Antes vs Depois da Filtragem 3D",
+                    )
+                    st.plotly_chart(fig_cmp, width="stretch", key="tech_cloud_cmp")
+
+        # 8. Bounding Box
+        with tabs[7]:
+            st.markdown("#### Bounding Box 3D Orientada (OBB)")
+            meas = run.measurement
+            if meas is None or not meas.success or meas.bounding_box is None or run.reconstruction is None:
+                st.info("Bounding Box 3D não calculada para esta captura.")
+            else:
+                obb = meas.bounding_box
+                fig_2d = create_plane_projection_plotly_figure(cloud=run.reconstruction.object_cloud_filtered, obb=obb)
+                st.plotly_chart(fig_2d, width="stretch", key="tech_plane_proj_2d")
+                st.code(
+                    f"Dimensões: C={format_ptbr_num(obb.length_cm, 2)} cm | L={format_ptbr_num(obb.width_cm, 2)} cm | A={format_ptbr_num(obb.height_cm, 2)} cm\n"
+                    f"Volume OBB: {format_ptbr_num(obb.bounding_volume_liters, 3)} L ({format_ptbr_num(obb.bounding_volume_cm3, 1)} cm³)\n"
+                    f"Orientação na mesa: {format_ptbr_num(obb.orientation_deg, 2)}° (mod 90: {format_ptbr_num(obb.orientation_deg_mod90, 2)}°)",
+                    language="text",
+                )
+                if run.projection_original is not None:
+                    st.caption(
+                        f"Projeção original: {run.projection_original.valid_vertex_count}/8 vértices válidos | "
+                        f"{run.projection_original.drawn_edge_count}/12 arestas desenhadas."
+                    )
+
+        # 9. Qualidade Dimensional
+        with tabs[8]:
+            st.markdown("#### Qualidade Dimensional e Elegibilidade")
+            if run.reconstruction is not None:
+                elig = run.reconstruction.eligibility
+                st.caption(f"Elegibilidade da reconstrução 3D: `{elig.status}` (eligible=`{elig.eligible}`)")
+                for r in elig.blocking_reasons:
+                    st.error(sanitize_user_facing_text(r))
+            if run.measurement is not None:
+                mq = run.measurement.quality
+                st.caption(
+                    f"Status qualidade: `{run.measurement.quality_status.value}` | "
+                    f"Pontos OBB: `{mq.points_used}` | Octantes: `{mq.occupied_octants_count}/8` | "
+                    f"Lacuna base: `{_fmt_pt_opt((mq.base_gap_m or 0.0) * 1000.0, 1, ' mm')}`"
+                )
+                if mq.robust_comparison is not None:
+                    rc = mq.robust_comparison
+                    st.caption(
+                        f"Comparação robusta P{rc.lower_percentile:.0f}-P{rc.upper_percentile:.0f}: "
+                        f"Δ=[{format_ptbr_num(rc.abs_diff_mm[0], 1)}, {format_ptbr_num(rc.abs_diff_mm[1], 1)}, {format_ptbr_num(rc.abs_diff_mm[2], 1)}] mm"
+                    )
+
+        # 10. Tempos de Processamento
+        with tabs[9]:
+            st.markdown("#### Tempos de Processamento por Estágio")
+            if run.timings_ms:
+                rows_t = "".join(
+                    f"<tr><td><b>{html.escape(k)}</b></td><td>{format_ptbr_num(v, 2)} ms</td></tr>"
+                    for k, v in run.timings_ms.items()
+                )
+                render_html(
+                    "<table class='pm-table'><thead><tr><th>Estágio</th><th>Duração</th></tr></thead>"
+                    f"<tbody>{rows_t}</tbody></table>"
+                )
+            else:
+                st.caption("Sem métricas de tempo registradas.")
+
+    return reprocess_requested
 
 
 # ============================================================================
@@ -1656,22 +2032,28 @@ def _render_cv_pipeline_expander(captured_pair: Optional[StereoPair], pair_label
 
 
 def render_measure_page() -> None:
-    """Renderiza a interface da página principal de medição."""
+    """Renderiza a página principal de medição tridimensional e demonstração manual."""
     inject_global_styles()
+    session = ensure_app_session_state()
     render_sidebar_hardware_and_params(show_advanced=True)
 
     render_header(
         title="Medição tridimensional",
-        subtitle="Aquisição de pares estéreo e recomendação dimensional de embalagens",
+        subtitle="Fluxo operacional integrado para captura estéreo, medição 3D e recomendação de embalagens",
     )
 
-    tab_cam, tab_demo = st.tabs([
-        "Aquisição Estéreo",
-        "Demonstração Manual",
-    ])
+    if st.session_state.get("session_notice"):
+        st.info(st.session_state.pop("session_notice"))
+
+    tab_cam, tab_demo = st.tabs(
+        [
+            "Medição Estéreo",
+            "Demonstração Manual",
+        ]
+    )
 
     # ------------------------------------------------------------------------
-    # ABA 1: Aquisição Estéreo
+    # ABA 1: Medição Estéreo (5 Etapas + Gravação + Exportação + Técnico)
     # ------------------------------------------------------------------------
     with tab_cam:
         cam_active = (
@@ -1679,321 +2061,299 @@ def render_measure_page() -> None:
             and st.session_state.get("camera_streaming", False)
         )
         captured_pair: Optional[StereoPair] = st.session_state.get("captured_pair")
-        pair_label: str = st.session_state.get("captured_pair_label", "Par capturado")
+        active_run: Optional[PipelineRunBundle] = st.session_state.get("active_pipeline_run")
+        calibration: Optional[StereoCalibrationResult] = st.session_state.get("calibration_result")
 
-        # Contêiner superior reservado aos painéis de imagem (preenchido após pipeline)
-        top_viewports = st.container()
+        # Mantém compatibilidade de plano atualizada
+        if calibration is not None and session.plane_reference is not None and session.plane_compatibility is None:
+            session.refresh_plane_compatibility(calibration)
 
-        # Espaçamento vertical entre os painéis de câmera e os botões
-        render_html("<div style='margin-top: 16px;'></div>")
+        # Contêiner para o ribbon e barra de sessão/gravação (preenchido após leitura dos modos da Etapa 2)
+        ribbon_slot = st.container()
 
-        # Barra de Ações Operacionais
-        col_act1, col_act2, col_info = st.columns([1.3, 1.3, 3])
-        with col_act1:
-            capture_disabled = not cam_active or (captured_pair is not None)
-            if st.button("Capturar par estéreo", width="stretch", type="primary", disabled=capture_disabled):
-                cam = st.session_state.get("stereo_camera")
-                if cam is not None and cam_active:
-                    try:
-                        pair = cam.read(flush_buffer=True)
-                        cam.save_pair(pair=pair, directory="data/captures", prefix="meas")
-                        st.session_state["captured_pair"] = pair
-                        st.session_state["captured_pair_label"] = "Par capturado"
-                        st.rerun()
-                    except Exception as exc:
-                        st.error(f"Falha na captura: {exc}")
+        # Etapa 1: Preparar câmeras
+        _render_stage1_cameras_and_offline(session=session, captured_pair=captured_pair, active_run=active_run)
 
-        with col_act2:
-            new_meas_disabled = captured_pair is None
-            if st.button("Nova captura", width="stretch", disabled=new_meas_disabled):
-                st.session_state["captured_pair"] = None
-                st.session_state["captured_pair_label"] = "Par capturado"
+        # Etapa 2: Preparar área de medição
+        seg_strategy, plane_method, use_bg_for_ransac, chessboard_pair, board_thickness_mm, confirm_on_table = (
+            _render_stage2_area_preparation(session=session, calibration=calibration)
+        )
+
+        # Avalia prontidão da sessão com os modos atuais
+        readiness = session.evaluate_readiness(
+            segmentation_strategy=seg_strategy,
+            plane_method=plane_method,
+            has_live_cameras=cam_active,
+            has_loaded_pair=(captured_pair is not None),
+            use_bg_for_ransac=use_bg_for_ransac,
+        )
+
+        # Preenche ribbon e barra superior de sessão/gravação
+        with ribbon_slot:
+            ribbon_steps = compute_measurement_step_ribbon_states(
+                session=session,
+                readiness=readiness,
+                cam_active=cam_active,
+                captured_pair_present=(captured_pair is not None),
+                captured_pair_is_offline=bool(st.session_state.get("captured_pair_is_offline", False)),
+                active_run=active_run,
+            )
+            render_html(render_step_ribbon(ribbon_steps))
+            _render_session_and_recording_bar(session=session, readiness=readiness, captured_pair=captured_pair)
+
+        # Etapa 3: Posicionar o objeto
+        st.markdown("### Etapa 3 — Posicionar o objeto")
+        render_html("""
+        <div class="pm-card-subtle" style="border-left: 3px solid #14B8A6;">
+            <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); gap:6px 14px; font-size:0.81rem; color:#E2E8F0; line-height:1.45;">
+                <div><strong>1. Objeto único:</strong> posicione apenas um objeto na mesa (retire o tabuleiro).</div>
+                <div><strong>2. Enquadramento:</strong> mantenha o objeto totalmente visível nas duas câmeras.</div>
+                <div><strong>3. Estabilidade:</strong> evite movimentação durante a captura.</div>
+                <div><strong>4. Superfície e luz:</strong> prefira objetos opacos com iluminação uniforme.</div>
+                <div><strong>5. Sem oclusões:</strong> evite sombras fortes ou contato com as bordas.</div>
+            </div>
+        </div>
+        """)
+
+        # Etapa 4: Capturar e medir
+        st.markdown("### Etapa 4 — Capturar e medir")
+        for item in readiness.blocking_items:
+            st.warning(item)
+
+        img_w, img_h = (
+            (captured_pair.left.shape[1], captured_pair.left.shape[0])
+            if captured_pair is not None
+            else session.resolution
+        )
+        cfg_bundle = _build_pipeline_config_from_state(
+            img_width=img_w,
+            img_height=img_h,
+            seg_strategy=seg_strategy,
+            plane_method=plane_method,
+            use_bg_for_ransac=use_bg_for_ransac,
+            board_thickness_mm=board_thickness_mm,
+            confirm_on_table=confirm_on_table,
+        )
+
+        btn_loaded_state = get_measure_loaded_button_state(
+            captured_pair_present=(captured_pair is not None),
+            calibration_present=(calibration is not None),
+            readiness=readiness,
+            cam_active=cam_active,
+        )
+
+        act1, act2, act3 = st.columns([1.5, 1.7, 1.2])
+        with act1:
+            can_live_measure = cam_active and calibration is not None and readiness.ready_for_measurement
+            btn_capture_measure = st.button(
+                "Capturar e medir",
+                type="primary",
+                width="stretch",
+                disabled=not can_live_measure,
+                key="stage4_capture_measure_btn",
+            )
+        with act2:
+            btn_measure_loaded = st.button(
+                btn_loaded_state["label"],
+                type=btn_loaded_state["button_type"],
+                width="stretch",
+                disabled=not btn_loaded_state["enabled"],
+                help=btn_loaded_state["help"],
+                key="stage4_measure_loaded_btn",
+            )
+        with act3:
+            if st.button(
+                "Nova medição",
+                width="stretch",
+                disabled=(captured_pair is None and active_run is None),
+                key="stage4_new_meas_btn",
+            ):
+                _clear_active_capture_and_results()
                 st.rerun()
 
-        with col_info:
-            if captured_pair is not None:
-                render_html(f"""
-                <div style="font-size:0.85rem; color:#38BDF8; padding:8px 0;">
-                    Par ativo (<code>{html.escape(pair_label)}</code>) processado automaticamente abaixo.
-                </div>
-                """)
-            elif cam_active:
-                render_html("""
-                <div style="font-size:0.85rem; color:#10B981; padding:8px 0;">
-                    Sensores operando em tempo real. Posicione o objeto no campo de visão comum.
-                </div>
-                """)
-            else:
-                render_html("""
-                <div style="font-size:0.85rem; color:#94A3B8; padding:8px 0;">
-                    Dispositivos desconectados. Conecte as câmeras na barra lateral ou carregue um par local abaixo.
-                </div>
-                """)
+        if btn_loaded_state["is_diagnostic_only"]:
+            st.caption(
+                "Modo diagnóstico: sem plano de apoio válido ou preparação completa, "
+                "o processamento serve apenas para inspeção técnica e bloqueará dimensões e recomendação."
+            )
 
-        # Seletor offline de pares locais existentes
-        with st.container():
-            col_src, col_pid, col_btn = st.columns([1.4, 2.2, 1.2])
-            with col_src:
-                offline_src = st.selectbox(
-                    "Origem offline:",
-                    options=["Capturas (data/captures)", "Calibração (data/calibration/pairs)"],
-                    index=0,
-                    key="offline_pair_source",
-                )
-            src_dir = CAPTURES_DIR if offline_src.startswith("Capturas") else CALIB_PAIRS_DIR
-            available_pairs = _list_offline_pairs(src_dir)
-            pair_ids = list(available_pairs.keys())
+        def _execute_pipeline_on_pair(
+            pair_to_run: StereoPair,
+            cap_id: str,
+            src_kind: str,
+            src_label: str,
+            is_offline: bool,
+        ) -> None:
+            if calibration is None:
+                st.error("Nenhuma calibração estéreo ativa carregada.")
+                return
+            pbar = st.progress(0.0, text="Iniciando pipeline de medição...")
 
-            with col_pid:
-                chosen_pid = st.selectbox(
-                    "Par estéreo local:",
-                    options=pair_ids if pair_ids else ["(nenhum par encontrado)"],
-                    index=0,
-                    disabled=not pair_ids,
-                    key="offline_pair_id",
+            def _on_prog(frac: float, msg: str) -> None:
+                pbar.progress(min(1.0, max(0.0, frac)), text=msg)
+                _record_current_state_frame(
+                    pair=pair_to_run,
+                    mode_label="PROCESSANDO",
+                    pace_realtime=True,
+                    force=False,
                 )
-            with col_btn:
-                st.markdown("<div style='height: 27px;'></div>", unsafe_allow_html=True)
-                if st.button("Carregar par local", width="stretch", disabled=not pair_ids):
-                    paths = available_pairs[chosen_pid]
-                    img_l = cv2.imread(str(paths["left_path"]))
-                    img_r = cv2.imread(str(paths["right_path"]))
-                    if img_l is None or img_r is None:
-                        st.error(f"Falha ao carregar imagens do par {chosen_pid}.")
-                    else:
-                        st.session_state["captured_pair"] = StereoPair(left=img_l, right=img_r)
-                        st.session_state["captured_pair_label"] = chosen_pid
+
+            run_bundle = run_full_measurement_pipeline(
+                pair=pair_to_run,
+                calibration=calibration,
+                session=session,
+                config=cfg_bundle,
+                capture_id=cap_id,
+                source_kind=src_kind,
+                source_label=src_label,
+                is_offline_diagnostic=is_offline,
+                is_synthetic=False,
+                chessboard_pair=chessboard_pair,
+                progress_callback=_on_prog,
+            )
+            pbar.empty()
+            st.session_state["active_pipeline_run"] = run_bundle
+            st.session_state["last_export_bundle"] = None
+            _record_current_state_frame(
+                pair=pair_to_run,
+                mode_label="OFFLINE" if is_offline else "CAPTURA CONGELADA",
+                pace_realtime=True,
+                force=True,
+            )
+            st.rerun()
+
+        if btn_capture_measure:
+            cam: Optional[StereoCameraCapture] = st.session_state.get("stereo_camera")
+            if cam is not None and cam_active:
+                try:
+                    new_pair = cam.read(flush_buffer=True)
+                    _, _, saved_pid = cam.save_pair(pair=new_pair, directory=str(CAPTURES_DIR), prefix="meas")
+                    _clear_active_capture_and_results()
+                    new_cap_id = generate_capture_id("live")
+                    st.session_state["captured_pair"] = new_pair
+                    st.session_state["captured_pair_label"] = saved_pid
+                    st.session_state["captured_pair_source_kind"] = "live_capture"
+                    st.session_state["captured_pair_is_offline"] = False
+                    st.session_state["active_capture_id"] = new_cap_id
+                    _execute_pipeline_on_pair(
+                        pair_to_run=new_pair,
+                        cap_id=new_cap_id,
+                        src_kind="live_capture",
+                        src_label=saved_pid,
+                        is_offline=False,
+                    )
+                except Exception as exc:
+                    st.error(f"Falha ao capturar par estéreo: {exc}")
+
+        if btn_measure_loaded and captured_pair is not None:
+            cap_id = st.session_state.get("active_capture_id") or generate_capture_id("cap")
+            st.session_state["active_capture_id"] = cap_id
+            lbl = st.session_state.get("captured_pair_label", "Par carregado")
+            is_off = bool(st.session_state.get("captured_pair_is_offline", False))
+            src_kind = st.session_state.get("captured_pair_source_kind", "offline_file" if is_off else "live_capture")
+            _execute_pipeline_on_pair(
+                pair_to_run=captured_pair,
+                cap_id=cap_id,
+                src_kind=src_kind,
+                src_label=lbl,
+                is_offline=is_off,
+            )
+
+        # Etapa 5: Apresentar resultado + Exportação
+        _render_stage5_results(run=active_run, session=session, captured_pair=captured_pair)
+
+        if active_run is not None:
+            st.markdown("#### Ações sobre a Medição Atual")
+            ex_c1, ex_c2, ex_c3 = st.columns([1.3, 1.3, 1.6])
+            with ex_c1:
+                if st.button("Realizar nova medição", width="stretch", key="stage5_new_meas_btn"):
+                    _clear_active_capture_and_results()
+                    st.rerun()
+            with ex_c2:
+                if st.button("Exportar resultado (JSON + ZIP)", width="stretch", key="stage5_export_btn"):
+                    try:
+                        exp_res = export_measurement_bundle(active_run)
+                        st.session_state["last_export_bundle"] = exp_res
                         st.rerun()
-
-        # Contêiner superior de resultados (dimensões, recomendação e nuvem 3D)
-        top_results = st.container()
-
-        # Espaçamento vertical antes da seção técnica
-        render_html("<div style='margin-top: 24px;'></div>")
-
-        # Expansor técnico (executa pipeline completo Issues #3, #4 e #5)
-        pipeline_out = _render_cv_pipeline_expander(captured_pair, pair_label)
-        rect_res: Optional[RectificationResult] = pipeline_out["rect_res"]
-        recon_res: Optional[ReconstructionResult] = pipeline_out["recon_res"]
-        meas_res: Optional[MeasurementResult] = pipeline_out["meas_res"]
-        left_annotated_bgr: Optional[np.ndarray] = pipeline_out["left_annotated_bgr"]
-        right_display_bgr: Optional[np.ndarray] = pipeline_out["right_display_bgr"]
-        disp_space: str = pipeline_out["display_space_label"]
-        err_msg: Optional[str] = pipeline_out["error_msg"]
-        max_disp_pts: int = pipeline_out["max_display_pts"]
-
-        # Preenchimento dos painéis de câmera no topo
-        with top_viewports:
-            if captured_pair is None:
-                render_live_camera_pair()
-            else:
-                col_l, col_r = st.columns(2)
-                if meas_res is not None and meas_res.success and left_annotated_bgr is not None:
-                    left_show_bgr = left_annotated_bgr
-                    left_status_txt = f"OBB 3D ({disp_space})"
-                    left_status_col = "#10B981"
-                elif rect_res is not None and disp_space == "Retificada":
-                    left_show_bgr = rect_res.left_rectified
-                    left_status_txt = f"{pair_label} (Retificada — sem OBB)"
-                    left_status_col = "#F59E0B"
-                else:
-                    left_show_bgr = captured_pair.left
-                    left_status_txt = f"{pair_label} (Original — sem OBB)"
-                    left_status_col = "#F59E0B"
-
-                if right_display_bgr is not None:
-                    right_show_bgr = right_display_bgr
-                    right_space_txt = disp_space
-                else:
-                    right_show_bgr = captured_pair.right
-                    right_space_txt = "Original"
-
-                res_l = f"{left_show_bgr.shape[1]} × {left_show_bgr.shape[0]}"
-                res_r = f"{right_show_bgr.shape[1]} × {right_show_bgr.shape[0]}"
-
-                with col_l:
-                    render_html(f"""
-                    <div style="display:flex; justify-content:space-between; font-size:0.8rem; margin-bottom:4px;">
-                        <span style="font-weight:600;">Câmera Esquerda (Referência)</span>
-                        <span style="color:{left_status_col}; font-weight:600;">● {html.escape(left_status_txt)} ({res_l})</span>
-                    </div>
-                    """)
-                    st.image(cv2.cvtColor(left_show_bgr, cv2.COLOR_BGR2RGB), width="stretch")
-
-                with col_r:
-                    render_html(f"""
-                    <div style="display:flex; justify-content:space-between; font-size:0.8rem; margin-bottom:4px;">
-                        <span style="font-weight:600;">Câmera Direita (Auxiliar)</span>
-                        <span style="color:#38BDF8; font-weight:600;">● {html.escape(pair_label)} ({right_space_txt}, {res_r})</span>
-                    </div>
-                    """)
-                    st.image(cv2.cvtColor(right_show_bgr, cv2.COLOR_BGR2RGB), width="stretch")
-
-        # Preenchimento dos indicadores dimensionais, recomendação e nuvem 3D no topo
-        with top_results:
-            render_html("<div style='margin-top: 16px;'></div>")
-
-            if captured_pair is None:
-                st.markdown("### Indicadores Dimensionais")
-                c1, c2, c3, c4 = st.columns(4)
-                with c1:
-                    render_html(render_metric_card("Comprimento", "—", "aguardando captura estéreo"))
-                with c2:
-                    render_html(render_metric_card("Largura", "—", "aguardando captura estéreo"))
-                with c3:
-                    render_html(render_metric_card("Altura", "—", "aguardando captura estéreo"))
-                with c4:
-                    render_html(render_metric_card("Volume Delimitador", "—", "caixa delimitadora 3D"))
-            elif err_msg is not None:
-                st.error(err_msg)
-                st.markdown("### Indicadores Dimensionais")
-                c1, c2, c3, c4 = st.columns(4)
-                with c1:
-                    render_html(render_metric_card("Comprimento", "—", "erro no processamento"))
-                with c2:
-                    render_html(render_metric_card("Largura", "—", "erro no processamento"))
-                with c3:
-                    render_html(render_metric_card("Altura", "—", "erro no processamento"))
-                with c4:
-                    render_html(render_metric_card("Volume Delimitador", "—", "erro no processamento"))
-            elif meas_res is None or not meas_res.success or meas_res.bounding_box is None:
-                reasons = meas_res.blocking_reasons if meas_res is not None else ["Resultado de medição indisponível."]
-                reasons_li = "".join(f"<li>{html.escape(r)}</li>" for r in reasons)
-                render_html(f"""
-                <div class="pm-card" style="border-left: 4px solid #EF4444; margin-bottom: 1rem;">
-                    <div style="font-weight: 700; color: #F87171; font-size: 0.95rem;">
-                        Medição automática e recomendação bloqueadas
-                    </div>
-                    <div style="color: #CBD5E1; font-size: 0.82rem; margin-top: 0.25rem;">
-                        Dimensões e embalagens de capturas anteriores não são reutilizadas quando a reconstrução atual é inelegível ou degenerada.
-                    </div>
-                    <ul style="margin: 0.45rem 0 0 1.2rem; color: #FCA5A5; font-size: 0.82rem;">{reasons_li}</ul>
-                </div>
-                """)
-                st.markdown("### Indicadores Dimensionais")
-                c1, c2, c3, c4 = st.columns(4)
-                with c1:
-                    render_html(render_metric_card("Comprimento", "—", "medição bloqueada"))
-                with c2:
-                    render_html(render_metric_card("Largura", "—", "medição bloqueada"))
-                with c3:
-                    render_html(render_metric_card("Altura", "—", "medição bloqueada"))
-                with c4:
-                    render_html(render_metric_card("Volume Delimitador", "—", "medição bloqueada"))
-
-                if recon_res is not None and not recon_res.object_cloud_filtered.is_empty:
-                    st.markdown("### Nuvem de Pontos 3D (Diagnóstico)")
-                    fig_diag, _ = create_point_cloud_plotly_figure(
-                        primary_cloud=recon_res.object_cloud_filtered,
-                        primary_name="Objeto filtrado (diagnóstico)",
-                        plane=recon_res.plane_result.plane if recon_res.plane_result.success else None,
-                        show_plane=recon_res.plane_result.success,
-                        color_mode="height_above_plane" if recon_res.plane_result.success else "rgb",
-                        max_display_points=max_disp_pts,
-                        title="Nuvem 3D Diagnóstica (medição bloqueada)",
-                    )
-                    st.plotly_chart(fig_diag, width="stretch", key="top_cloud_3d_blocked")
-            else:
-                obb = meas_res.bounding_box
-                readiness = meas_res.recommendation_readiness
-                requires_review = (
-                    meas_res.quality_status == MeasurementQualityStatus.ESTIMATED_REQUIRES_REVIEW
-                )
-                if requires_review and readiness is not None:
-                    rev_li = "".join(f"<li>{html.escape(r)}</li>" for r in readiness.review_reasons)
-                    render_html(f"""
-                    <div class="pm-card" style="border-left: 4px solid #F59E0B; margin-bottom: 1rem;">
-                        <div style="font-weight: 700; color: #FBBF24; font-size: 0.95rem;">
-                            Medição estimada — REQUER REVISÃO (recomendação automática suprimida)
-                        </div>
-                        <div style="color: #CBD5E1; font-size: 0.8rem; margin-top: 0.25rem; line-height: 1.4;">
-                            As dimensões e visualizações diagnósticas permanecem disponíveis, mas a embalagem não é
-                            exibida como recomendação automática confiável devido aos indícios abaixo.
-                            O fluxo de nova captura ou confirmação explícita do operador será tratado na Issue #7.
-                        </div>
-                        <ul style="margin: 0.45rem 0 0 1.2rem; color: #FDE68A; font-size: 0.8rem;">{rev_li}</ul>
-                        <div style="color: #94A3B8; font-size: 0.76rem; margin-top: 0.45rem;">
-                            {html.escape(readiness.limitations_note)}
-                        </div>
-                    </div>
-                    """)
-                else:
-                    render_html(f"""
-                    <div class="pm-card-subtle" style="border-left: 4px solid #14B8A6; margin-bottom: 1rem;">
-                        <div style="font-weight: 700; color: #F1F5F9; font-size: 0.9rem;">
-                            Medição estimada sem alertas críticos — Diagnóstico offline / NÃO validada fisicamente (Issue #8)
-                        </div>
-                        <div style="color: #CBD5E1; font-size: 0.8rem; margin-top: 0.25rem; line-height: 1.4;">
-                            {html.escape(meas_res.disclaimer)}
-                            Compatibilidade física declarada: <code>{html.escape(meas_res.physical_compatibility_status)}</code>.
-                        </div>
-                    </div>
-                    """)
-
-                st.markdown("### Indicadores Dimensionais")
-                sub_dim_suffix = " (requer revisão)" if requires_review else ""
-                c1, c2, c3, c4 = st.columns(4)
-                with c1:
-                    render_html(render_metric_card("Comprimento", format_dim(obb.length_cm), f"maior dimensão na base{sub_dim_suffix}"))
-                with c2:
-                    render_html(render_metric_card("Largura", format_dim(obb.width_cm), f"menor dimensão na base{sub_dim_suffix}"))
-                with c3:
-                    render_html(render_metric_card("Altura", format_dim(obb.height_cm), f"perpendicular ao plano (h=0){sub_dim_suffix}"))
-                with c4:
-                    render_html(
-                        render_metric_card(
-                            "Volume Delimitador",
-                            format_liters(obb.bounding_volume_liters),
-                            f"{format_ptbr_num(obb.bounding_volume_cm3, 0)} cm³ (volume OBB)",
+                    except Exception as exc:
+                        st.error(f"Falha na exportação: {exc}")
+            with ex_c3:
+                exp_bundle: Optional[ExportBundleResult] = st.session_state.get("last_export_bundle")
+                if (
+                    exp_bundle is not None
+                    and exp_bundle.measurement_id == active_run.measurement_id
+                    and exp_bundle.zip_path.exists()
+                ):
+                    with exp_bundle.zip_path.open("rb") as zfh:
+                        st.download_button(
+                            f"Baixar pacote ZIP ({exp_bundle.zip_path.name})",
+                            data=zfh.read(),
+                            file_name=exp_bundle.zip_path.name,
+                            mime="application/zip",
+                            type="primary",
+                            width="stretch",
+                            key="stage5_download_zip_btn",
                         )
-                    )
-
-                for warn in meas_res.warnings:
-                    st.warning(warn)
-
-                if requires_review:
-                    st.info(
-                        "Recomendação de embalagem não exibida automaticamente porque a medição foi classificada como "
-                        "`estimated_requires_review`. Realize uma nova captura ou inspeção na aba técnica."
-                    )
-                elif meas_res.recommendation is not None:
-                    rec = meas_res.recommendation
-                    render_html("<div style='margin-top: 16px;'></div>")
-                    st.markdown("### Recomendação de Embalagem")
                     st.caption(
-                        f"Contexto: `{meas_res.recommendation_context}` — recomendação de diagnóstico baseada na OBB "
-                        "observada (não constitui medição física validada)."
+                        f"Salvo localmente em `{exp_bundle.export_dir}` ({len(exp_bundle.included_files)} arquivos)."
                     )
-                    render_recommended_card_refactored(rec.recommended, rec.has_compatible)
-                    render_html("<div style='margin-top: 16px;'></div>")
-                    st.markdown("### Comparação de Todas as Embalagens")
-                    render_comparison_table_custom(rec.evaluations)
-                    render_html(f"""
-                    <div style="font-size: 0.75rem; color: #94A3B8; margin-top: 0.6rem; line-height: 1.4;">
-                        * <strong>Hipótese de projeto:</strong> Espaço interno útil estimado deduzindo {format_ptbr_num(rec.wall_thickness)} cm por parede.
-                        Margem de segurança configurada: {format_ptbr_num(rec.margin_per_face)} cm por face (aplicada uma única vez).
-                        Preços de referência avulsos oficiais não incluem tarifas de postagem.
-                    </div>
-                    """)
 
-                if recon_res is not None and not recon_res.object_cloud_filtered.is_empty:
-                    render_html("<div style='margin-top: 16px;'></div>")
-                    st.markdown("### Nuvem de Pontos 3D, Bounding Box e Plano de Apoio")
-                    fig_top, _ = create_point_cloud_plotly_figure(
-                        primary_cloud=recon_res.object_cloud_filtered,
-                        primary_name="Objeto filtrado",
-                        plane=recon_res.plane_result.plane if recon_res.plane_result.success else None,
-                        show_plane=recon_res.plane_result.success,
-                        color_mode="height_above_plane" if recon_res.plane_result.success else "rgb",
-                        max_display_points=max_disp_pts,
-                        title="Nuvem 3D + Bounding Box 3D + Plano de Apoio (m)",
-                        bounding_box=obb,
-                        show_bounding_box=True,
+        # Detalhes Técnicos Organizados e Configurações Avançadas
+        reprocess = _render_technical_details_expander(
+            run=active_run,
+            session=session,
+            calibration=calibration,
+            img_width=img_w,
+            img_height=img_h,
+        )
+        if reprocess and captured_pair is not None:
+            cap_id = st.session_state.get("active_capture_id") or generate_capture_id("cap")
+            lbl = st.session_state.get("captured_pair_label", "Par atual")
+            is_off = bool(st.session_state.get("captured_pair_is_offline", False))
+            src_kind = st.session_state.get("captured_pair_source_kind", "offline_file" if is_off else "live_capture")
+            cfg_re = _build_pipeline_config_from_state(
+                img_width=img_w,
+                img_height=img_h,
+                seg_strategy=seg_strategy,
+                plane_method=plane_method,
+                use_bg_for_ransac=use_bg_for_ransac,
+                board_thickness_mm=board_thickness_mm,
+                confirm_on_table=confirm_on_table,
+            )
+            if calibration is not None:
+                def _on_reproc_prog(frac: float, msg: str) -> None:
+                    _record_current_state_frame(
+                        pair=captured_pair,
+                        mode_label="PROCESSANDO",
+                        pace_realtime=True,
+                        force=False,
                     )
-                    st.plotly_chart(fig_top, width="stretch", key="top_cloud_3d_measured")
+
+                run_bundle = run_full_measurement_pipeline(
+                    pair=captured_pair,
+                    calibration=calibration,
+                    session=session,
+                    config=cfg_re,
+                    capture_id=cap_id,
+                    source_kind=src_kind,
+                    source_label=lbl,
+                    is_offline_diagnostic=is_off,
+                    is_synthetic=False,
+                    chessboard_pair=chessboard_pair,
+                    progress_callback=_on_reproc_prog,
+                )
+                st.session_state["active_pipeline_run"] = run_bundle
+                st.session_state["last_export_bundle"] = None
+                _record_current_state_frame(
+                    pair=captured_pair,
+                    mode_label="OFFLINE" if is_off else "CAPTURA CONGELADA",
+                    pace_realtime=True,
+                    force=True,
+                )
+                st.rerun()
 
     # ------------------------------------------------------------------------
-    # ABA 2: Demonstração Manual
+    # ABA 2: Demonstração Manual (independente de câmeras)
     # ------------------------------------------------------------------------
     with tab_demo:
         render_html("""
@@ -2048,7 +2408,7 @@ def render_measure_page() -> None:
 
             render_html(f"""
             <div style="font-size: 0.75rem; color: #94A3B8; margin-top: 0.85rem; line-height: 1.4;">
-                * <strong>Hipótese de projeto:</strong> Espaço interno útil estimado deduzindo {format_ptbr_num(res.wall_thickness)} cm por parede (chapa típica de papelão).
+                Espaço interno útil estimado deduzindo {format_ptbr_num(res.wall_thickness)} cm por parede (chapa típica de papelão).
                 Margem de segurança configurada: {format_ptbr_num(res.margin_per_face)} cm por face.
                 Preços de referência avulsos oficiais não incluem tarifas de postagem.
             </div>
