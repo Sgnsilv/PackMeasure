@@ -3,18 +3,42 @@
 from __future__ import annotations
 
 import logging
-from typing import Optional, Tuple
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
 
 import cv2
+import numpy as np
 import streamlit as st
 
+from src.calibration import StereoCalibrationResult, list_saved_calibration_pairs
 from src.capture import CameraConfig, StereoCameraCapture, StereoPair
+from src.depth import (
+    DepthConfig,
+    DepthResult,
+    estimate_depth,
+    render_depth_visualization,
+)
+from src.disparity import (
+    SGBM_MODES,
+    DisparityResult,
+    SGBMConfig,
+    compute_disparity,
+    estimate_disparity_range,
+    render_disparity_visualization,
+)
 from src.packaging import (
     DEFAULT_MARGIN_PER_FACE,
     DEFAULT_MIN_OCCUPANCY_THRESHOLD,
     DEFAULT_WALL_THICKNESS,
     PackageRecommender,
     RecommendationResult,
+)
+from src.rectification import (
+    RectificationConfig,
+    RectificationResult,
+    StereoRectifier,
+    create_epipolar_comparison_image,
+    evaluate_pair_chessboard_alignment,
 )
 from src.ui_components import (
     format_dim,
@@ -31,6 +55,10 @@ from src.ui_components import (
 )
 
 logger = logging.getLogger(__name__)
+
+CALIBRATION_DIR = Path("data/calibration")
+CAPTURES_DIR = Path("data/captures")
+CALIB_PAIRS_DIR = Path("data/calibration/pairs")
 
 
 # ============================================================================
@@ -102,6 +130,42 @@ def start_cameras(left_src: str, right_src: str, width: int, height: int) -> Tup
 
 
 # ============================================================================
+# Helpers Offline (Pares Locais e Arquivos de Calibração)
+# ============================================================================
+
+
+def _list_available_calibration_files() -> List[Path]:
+    """Lista arquivos .npz de calibração (exclui legado pickle por padrão)."""
+    if not CALIBRATION_DIR.exists():
+        return []
+    files = [
+        p for p in sorted(CALIBRATION_DIR.glob("*.npz"))
+        if "legacy" not in p.name.lower()
+    ]
+    # Prioriza a calibração ativa no topo
+    files.sort(key=lambda p: (0 if p.name == "stereo_calibration.npz" else 1, p.name))
+    return files
+
+
+def _list_offline_pairs(source_dir: Path) -> Dict[str, Dict[str, Path]]:
+    """Retorna dicionário {pair_id: {'left_path': Path, 'right_path': Path}}."""
+    items = list_saved_calibration_pairs(source_dir)
+    return {
+        item["pair_id"]: {
+            "left_path": item["left_path"],
+            "right_path": item["right_path"],
+        }
+        for item in items
+    }
+
+
+def _fmt_pt_opt(val: Optional[float], decimals: int = 2, suffix: str = "") -> str:
+    if val is None or not np.isfinite(val):
+        return "—"
+    return f"{format_ptbr_num(val, decimals)}{suffix}"
+
+
+# ============================================================================
 # Feed de Câmeras Não Bloqueante (Fragment)
 # ============================================================================
 
@@ -169,6 +233,297 @@ def render_live_camera_pair() -> None:
 
 
 # ============================================================================
+# Expansor Técnico de Visão Computacional (Issue #3)
+# ============================================================================
+
+
+def _render_cv_pipeline_expander(captured_pair: Optional[StereoPair], pair_label: str) -> None:
+    """Renderiza o expansor técnico de retificação, disparidade e profundidade."""
+    with st.expander("Processamento de visão computacional", expanded=captured_pair is not None):
+        render_html("""
+        <div style="font-size:0.82rem; color:#94A3B8; margin-bottom:0.85rem;">
+            Pipeline estéreo clássico (Issue #3): Retificação epipolar → StereoSGBM → Mapa de profundidade métrica (Z).
+            A segmentação do objeto, plano da mesa e Bounding Box 3D serão tratados na Issue #4.
+        </div>
+        """)
+
+        if captured_pair is None:
+            col_t1, col_t2, col_t3 = st.columns(3)
+            with col_t1:
+                render_html(render_camera_viewport_placeholder("Imagens Retificadas", "Carregue um par local ou capture", kind="rectified"))
+            with col_t2:
+                render_html(render_camera_viewport_placeholder("Mapa de Disparidade", "Aguardando par estéreo", kind="disparity"))
+            with col_t3:
+                render_html(render_camera_viewport_placeholder("Mapa de Profundidade (Z)", "Aguardando triangulação Q", kind="pointcloud"))
+            return
+
+        calib_files = _list_available_calibration_files()
+        if not calib_files:
+            st.warning("Nenhum arquivo de calibração (.npz) encontrado em data/calibration/.")
+            return
+
+        col_cal, col_alpha, col_zd = st.columns([2.2, 1.3, 1.3])
+        with col_cal:
+            calib_options = [p.name for p in calib_files]
+            selected_calib_name = st.selectbox(
+                "Calibração estéreo (.npz):",
+                options=calib_options,
+                index=0,
+                key="cv_calib_file",
+            )
+            selected_calib_path = CALIBRATION_DIR / selected_calib_name
+
+        with col_alpha:
+            alpha_mode = st.selectbox(
+                "Parâmetro alpha (retificação):",
+                options=["1.0 (preserva campo útil)", "0.5 (intermediário)", "0.0 (recorte válido)", "-1.0 (automático OpenCV)"],
+                index=0,
+                key="cv_rect_alpha_mode",
+            )
+            alpha_val = float(alpha_mode.split(" ")[0])
+
+        with col_zd:
+            zero_disp = st.checkbox(
+                "CALIB_ZERO_DISPARITY",
+                value=True,
+                help="Iguala os centros principais horizontais (cx1 = cx2), tornando válida Z = fB/d.",
+                key="cv_rect_zero_disp",
+            )
+
+        with st.expander("Configurações avançadas (Retificação, SGBM e Profundidade)", expanded=False):
+            c_adv1, c_adv2, c_adv3, c_adv4 = st.columns(4)
+            with c_adv1:
+                line_step = st.slider("Espaço linhas epipolares (px):", 20, 100, 40, 10, key="cv_line_step")
+                min_depth_m = st.number_input("Profundidade mín. Z (m):", 0.05, 1.50, 0.15, 0.05, key="cv_min_z")
+                max_depth_m = st.number_input("Profundidade máx. Z (m):", 0.30, 5.00, 2.00, 0.10, key="cv_max_z")
+                use_auto_disp = st.checkbox(
+                    "Faixa SGBM pela geometria",
+                    value=True,
+                    help="Calcula minDisparity e numDisparities a partir de f_rect, baseline e limites de profundidade.",
+                    key="cv_auto_disp",
+                )
+
+            with c_adv2:
+                range_min_z = st.number_input("Z mín. busca SGBM (m):", 0.10, 1.50, 0.25, 0.05, disabled=not use_auto_disp, key="cv_rng_min_z")
+                range_max_z = st.number_input("Z máx. busca SGBM (m):", 0.30, 5.00, 1.50, 0.10, disabled=not use_auto_disp, key="cv_rng_max_z")
+                manual_min_disp = st.number_input("minDisparity manual:", -640, 640, 80, 16, disabled=use_auto_disp, key="cv_min_disp")
+                manual_num_disp = st.number_input("numDisparities manual:", 16, 640, 448, 16, disabled=use_auto_disp, key="cv_num_disp")
+
+            with c_adv3:
+                block_size = st.select_slider("blockSize (ímpar):", options=[3, 5, 7, 9, 11, 13, 15], value=7, key="cv_bs")
+                sgbm_mode = st.selectbox("Modo SGBM:", options=list(SGBM_MODES.keys()), index=list(SGBM_MODES.keys()).index("SGBM_3WAY"), key="cv_mode")
+                uniqueness_ratio = st.slider("uniquenessRatio:", 0, 30, 10, 1, key="cv_uniq")
+                disp12_max_diff = st.number_input("disp12MaxDiff:", -1, 50, 2, 1, key="cv_d12")
+
+            with c_adv4:
+                speckle_window = st.number_input("speckleWindowSize:", 0, 500, 100, 10, key="cv_spk_win")
+                speckle_range = st.number_input("speckleRange:", 0, 32, 2, 1, key="cv_spk_rng")
+                pre_filter_cap = st.slider("preFilterCap:", 1, 63, 31, 1, key="cv_prefilt")
+                use_gray = st.checkbox("Entrada em escala de cinza", value=False, key="cv_gray")
+                compute_lrc = st.checkbox("Avaliar LRC (flip L↔R)", value=True, key="cv_lrc_chk")
+                apply_lrc_filter = st.checkbox("Filtrar pixels reprovados no LRC", value=False, disabled=not compute_lrc, key="cv_lrc_flt")
+                lrc_thresh = st.number_input("Limiar LRC (px):", 0.5, 5.0, 1.5, 0.25, disabled=not compute_lrc, key="cv_lrc_thr")
+
+            auto_penalties = st.checkbox("Usar penalidades P1/P2 padrão (8·C·bs² / 32·C·bs²)", value=True, key="cv_auto_p")
+            p1_manual: Optional[int] = None
+            p2_manual: Optional[int] = None
+            if not auto_penalties:
+                cp1, cp2 = st.columns(2)
+                with cp1:
+                    p1_manual = int(st.number_input("P1:", min_value=0, max_value=50000, value=1176, step=50, key="cv_p1"))
+                with cp2:
+                    p2_manual = int(st.number_input("P2 (> P1):", min_value=1, max_value=200000, value=4704, step=100, key="cv_p2"))
+
+        # Execução do pipeline com cache de mapas em session_state
+        if "stereo_rectifier" not in st.session_state or st.session_state["stereo_rectifier"] is None:
+            st.session_state["stereo_rectifier"] = StereoRectifier()
+        rectifier: StereoRectifier = st.session_state["stereo_rectifier"]
+
+        try:
+            calib = StereoCalibrationResult.load(selected_calib_path)
+            rect_cfg = RectificationConfig(alpha=alpha_val, zero_disparity=zero_disp)
+            rect_res: RectificationResult = rectifier.rectify_stereo_pair(captured_pair, calib, config=rect_cfg)
+            maps = rect_res.maps
+
+            if use_auto_disp:
+                range_est = estimate_disparity_range(
+                    maps,
+                    min_depth_m=float(range_min_z),
+                    max_depth_m=float(max(range_min_z + 0.1, range_max_z)),
+                    max_num_disparities=512,
+                )
+                eff_min_disp = range_est.min_disparity
+                eff_num_disp = range_est.num_disparities
+            else:
+                range_est = None
+                eff_min_disp = int(manual_min_disp)
+                eff_num_disp = int(manual_num_disp)
+
+            sgbm_cfg = SGBMConfig(
+                min_disparity=eff_min_disp,
+                num_disparities=eff_num_disp,
+                block_size=int(block_size),
+                p1=p1_manual,
+                p2=p2_manual,
+                disp12_max_diff=int(disp12_max_diff),
+                uniqueness_ratio=int(uniqueness_ratio),
+                speckle_window_size=int(speckle_window),
+                speckle_range=int(speckle_range),
+                pre_filter_cap=int(pre_filter_cap),
+                mode=sgbm_mode,
+                use_grayscale=bool(use_gray),
+                compute_lrc=bool(compute_lrc),
+                apply_lrc_filter=bool(apply_lrc_filter and compute_lrc),
+                lrc_max_diff_px=float(lrc_thresh),
+            )
+            disp_res: DisparityResult = compute_disparity(
+                rect_res.left_rectified,
+                rect_res.right_rectified,
+                config=sgbm_cfg,
+                valid_mask_left=rect_res.valid_mask_left,
+                valid_mask_right=rect_res.valid_mask_right,
+            )
+
+            depth_cfg = DepthConfig(
+                min_depth_m=float(min_depth_m),
+                max_depth_m=float(max(min_depth_m + 0.05, max_depth_m)),
+            )
+            depth_res: DepthResult = estimate_depth(disp_res, maps, config=depth_cfg)
+
+            board_align = evaluate_pair_chessboard_alignment(
+                captured_pair.left,
+                captured_pair.right,
+                calib,
+                maps,
+                pair_id=pair_label,
+            )
+        except Exception as exc:
+            st.error(f"Falha no processamento estéreo: {exc}")
+            return
+
+        if board_align is not None and board_align.median_abs_dy_px > 3.0:
+            st.warning(
+                f"Desalinhamento epipolar elevado detectado no tabuleiro deste par "
+                f"(mediana |y_left - y_right| = {format_ptbr_num(board_align.median_abs_dy_px, 2)} px). "
+                "Isso indica provável movimentação física das câmeras entre a sessão desta captura e a calibração carregada."
+            )
+
+        sub_orig, sub_epi, sub_disp, sub_depth, sub_diag = st.tabs([
+            "Originais e Retificadas",
+            "Alinhamento Epipolar",
+            "Mapa de Disparidade",
+            "Mapa de Profundidade (Z)",
+            "Métricas de Diagnóstico",
+        ])
+
+        with sub_orig:
+            st.caption(f"Par ativo: {pair_label} | Mapas em cache: {'Sim (reutilizados)' if rect_res.was_cached else 'Não (recalculados)'}")
+            c_o1, c_o2 = st.columns(2)
+            with c_o1:
+                st.image(cv2.cvtColor(captured_pair.left, cv2.COLOR_BGR2RGB), caption="Original — Esquerda", width="stretch")
+                st.image(cv2.cvtColor(rect_res.left_rectified, cv2.COLOR_BGR2RGB), caption=f"Retificada — Esquerda (área válida: {format_ptbr_num(maps.valid_area_left_pct, 1)}%)", width="stretch")
+            with c_o2:
+                st.image(cv2.cvtColor(captured_pair.right, cv2.COLOR_BGR2RGB), caption="Original — Direita", width="stretch")
+                st.image(cv2.cvtColor(rect_res.right_rectified, cv2.COLOR_BGR2RGB), caption=f"Retificada — Direita (área válida: {format_ptbr_num(maps.valid_area_right_pct, 1)}%)", width="stretch")
+
+        with sub_epi:
+            epi_vis = create_epipolar_comparison_image(
+                rect_res.left_rectified,
+                rect_res.right_rectified,
+                line_step_px=int(line_step),
+                draw_roi=True,
+                roi_left=maps.roi_left,
+                roi_right=maps.roi_right,
+            )
+            st.image(cv2.cvtColor(epi_vis, cv2.COLOR_BGR2RGB), caption="Comparação lado a lado com linhas horizontais epipolares e ROIs válidas", width="stretch")
+            if board_align is not None:
+                ea1, ea2, ea3, ea4 = st.columns(4)
+                with ea1:
+                    render_html(render_metric_card("Média |yL - yR|", f"{format_ptbr_num(board_align.mean_abs_dy_px, 3)} px", "cantos do tabuleiro"))
+                with ea2:
+                    render_html(render_metric_card("Mediana |yL - yR|", f"{format_ptbr_num(board_align.median_abs_dy_px, 3)} px", f"{board_align.corners_in_frame_both}/{board_align.total_corners} no quadro"))
+                with ea3:
+                    render_html(render_metric_card("P95 |yL - yR|", f"{format_ptbr_num(board_align.p95_abs_dy_px, 3)} px", "95º percentil"))
+                with ea4:
+                    render_html(render_metric_card("Máximo |yL - yR|", f"{format_ptbr_num(board_align.max_abs_dy_px, 3)} px", "pior canto"))
+            else:
+                st.info("Tabuleiro 9×6 não detectado neste par; inspeção visual disponível pelas linhas horizontais acima.")
+
+        with sub_disp:
+            disp_vis = render_disparity_visualization(disp_res.disparity_px, disp_res.valid_mask)
+            st.image(cv2.cvtColor(disp_vis, cv2.COLOR_BGR2RGB), caption="Mapa de disparidade StereoSGBM (escala em pixels; cinza escuro = sem correspondência)", width="stretch")
+            ds = disp_res.stats_full
+            d1, d2, d3, d4 = st.columns(4)
+            with d1:
+                render_html(render_metric_card("Disparidades válidas", f"{format_ptbr_num(ds.valid_pct_total, 1)}%", f"{format_ptbr_num(ds.valid_pct_reference, 1)}% da área retificada"))
+            with d2:
+                render_html(render_metric_card("Mediana (d)", _fmt_pt_opt(ds.median_px, 1, " px"), f"média: {_fmt_pt_opt(ds.mean_px, 1, ' px')}"))
+            with d3:
+                render_html(render_metric_card("Faixa P05–P95", f"{_fmt_pt_opt(ds.p05_px, 1)} – {_fmt_pt_opt(ds.p95_px, 1)} px", f"busca: [{sgbm_cfg.min_disparity}, {sgbm_cfg.min_disparity + sgbm_cfg.num_disparities})"))
+            with d4:
+                if disp_res.lrc_result is not None:
+                    lrc = disp_res.lrc_result
+                    render_html(render_metric_card("Consistência LRC", f"{format_ptbr_num(lrc.consistent_ratio_pct, 1)}%", f"med |Δd|: {_fmt_pt_opt(lrc.median_abs_diff_px, 2, ' px')}"))
+                else:
+                    render_html(render_metric_card("Consistência LRC", "Desativada", "habilite nas opções avançadas"))
+
+        with sub_depth:
+            depth_vis = render_depth_visualization(
+                depth_res.depth_z_m,
+                depth_res.valid_mask,
+                min_depth_m=depth_cfg.min_depth_m,
+                max_depth_m=depth_cfg.max_depth_m,
+            )
+            st.image(cv2.cvtColor(depth_vis, cv2.COLOR_BGR2RGB), caption="Mapa de profundidade métrica Z via matriz Q (unidades em metros; cinza escuro = inválido/NaN)", width="stretch")
+            zs = depth_res.stats_full
+            z1, z2, z3, z4 = st.columns(4)
+            with z1:
+                render_html(render_metric_card("Profundidade válida", f"{format_ptbr_num(zs.valid_pct_total, 1)}%", f"{format_ptbr_num(zs.valid_pct_reference, 1)}% da área retificada"))
+            with z2:
+                render_html(render_metric_card("Mediana Z", _fmt_pt_opt(zs.median_m, 3, " m"), f"dist. euclidiana med: {_fmt_pt_opt(zs.euclidean_median_m, 3, ' m')}"))
+            with z3:
+                render_html(render_metric_card("Faixa P05–P95 (Z)", f"{_fmt_pt_opt(zs.p05_m, 3)} – {_fmt_pt_opt(zs.p95_m, 3)} m", f"limites: [{format_ptbr_num(depth_cfg.min_depth_m, 2)}; {format_ptbr_num(depth_cfg.max_depth_m, 2)}] m"))
+            with z4:
+                render_html(render_metric_card("Mín / Máx Z", f"{_fmt_pt_opt(zs.min_m, 3)} / {_fmt_pt_opt(zs.max_m, 3)} m", "referencial retificado esquerdo"))
+
+            st.caption(
+                f"Equação projetiva ativa: `{depth_res.formula_metadata.formula_description}`. "
+                "Nota: Z é a coordenada ao longo do eixo óptico retificado, distinta da distância euclidiana radial r = √(X²+Y²+Z²)."
+            )
+
+        with sub_diag:
+            st.markdown("#### Parâmetros Geométricos e Desempenho")
+            m1, m2, m3, m4 = st.columns(4)
+            with m1:
+                render_html(render_metric_card("Foco retificado", f"{format_ptbr_num(maps.focal_length_px, 1)} px", f"baseline: {format_ptbr_num(maps.baseline_rect_m * 100.0, 2)} cm"))
+            with m2:
+                render_html(render_metric_card("Sobreposição máscara", f"{format_ptbr_num(maps.valid_overlap_mask_pct, 1)}%", f"common ROI: {format_ptbr_num(maps.common_roi_area_pct, 1)}%"))
+            with m3:
+                render_html(render_metric_card("Linhas epipolares", f"{format_ptbr_num(maps.epipolar_row_overlap_pct, 1)}%", f"Δcx: {format_ptbr_num(maps.principal_point_delta_x, 1)} px"))
+            with m4:
+                total_ms = rect_res.remap_time_ms + disp_res.compute_time_ms + disp_res.lrc_time_ms + depth_res.compute_time_ms
+                render_html(render_metric_card("Tempo pipeline", f"{format_ptbr_num(total_ms, 1)} ms", f"SGBM: {format_ptbr_num(disp_res.compute_time_ms, 1)} ms"))
+
+            st.markdown("#### Configuração Efetiva e Matriz Q")
+            col_q, col_cfg = st.columns(2)
+            with col_q:
+                st.code(np.array2string(maps.Q, precision=4, suppress_small=True), language="text")
+            with col_cfg:
+                cfg_lines = [
+                    f"Calibração: {selected_calib_name} (RMS estéreo={calib.stereo_rms:.3f} px, epi={calib.mean_epipolar_error:.3f} px)",
+                    f"Retificação: alpha={maps.alpha:.2f}, CALIB_ZERO_DISPARITY={maps.zero_disparity}, cache={'sim' if rect_res.was_cached else 'não'}",
+                    f"SGBM: mode={disp_res.resolved_mode_name}, minD={sgbm_cfg.min_disparity}, numD={sgbm_cfg.num_disparities}, bs={sgbm_cfg.block_size}",
+                    f"Penalidades: P1={disp_res.resolved_p1}, P2={disp_res.resolved_p2}, uniq={sgbm_cfg.uniqueness_ratio}, disp12MaxDiff={sgbm_cfg.disp12_max_diff}",
+                    f"Rejeições Z: não-finitos={depth_res.rejected_non_finite_count}, não-físicos={depth_res.rejected_non_physical_count}",
+                ]
+                if range_est is not None:
+                    cfg_lines.append(
+                        f"Estimativa faixa Z [{range_est.min_depth_m:.2f}; {range_est.max_depth_m:.2f}]m -> d=[{range_est.raw_d_min_px:.1f}; {range_est.raw_d_max_px:.1f}] px"
+                    )
+                st.code("\n".join(cfg_lines), language="text")
+
+
+# ============================================================================
 # Página Principal
 # ============================================================================
 
@@ -197,6 +552,7 @@ def render_measure_page() -> None:
             and st.session_state.get("camera_streaming", False)
         )
         captured_pair: Optional[StereoPair] = st.session_state.get("captured_pair")
+        pair_label: str = st.session_state.get("captured_pair_label", "Par capturado")
 
         # Exibição dos painéis das câmeras
         if captured_pair is not None:
@@ -211,7 +567,7 @@ def render_measure_page() -> None:
                 render_html(f"""
                 <div style="display:flex; justify-content:space-between; font-size:0.8rem; margin-bottom:4px;">
                     <span style="font-weight:600;">Câmera Esquerda (Referência)</span>
-                    <span style="color:#38BDF8; font-weight:600;">● Par capturado ({res_l})</span>
+                    <span style="color:#38BDF8; font-weight:600;">● {pair_label} ({res_l})</span>
                 </div>
                 """)
                 st.image(rgb_l, width="stretch")
@@ -220,7 +576,7 @@ def render_measure_page() -> None:
                 render_html(f"""
                 <div style="display:flex; justify-content:space-between; font-size:0.8rem; margin-bottom:4px;">
                     <span style="font-weight:600;">Câmera Direita (Auxiliar)</span>
-                    <span style="color:#38BDF8; font-weight:600;">● Par capturado ({res_r})</span>
+                    <span style="color:#38BDF8; font-weight:600;">● {pair_label} ({res_r})</span>
                 </div>
                 """)
                 st.image(rgb_r, width="stretch")
@@ -241,6 +597,7 @@ def render_measure_page() -> None:
                         pair = cam.read(flush_buffer=True)
                         cam.save_pair(pair=pair, directory="data/captures", prefix="meas")
                         st.session_state["captured_pair"] = pair
+                        st.session_state["captured_pair_label"] = "Par capturado"
                         st.rerun()
                     except Exception as exc:
                         st.error(f"Falha na captura: {exc}")
@@ -249,13 +606,14 @@ def render_measure_page() -> None:
             new_meas_disabled = captured_pair is None
             if st.button("Nova captura", width="stretch", disabled=new_meas_disabled):
                 st.session_state["captured_pair"] = None
+                st.session_state["captured_pair_label"] = "Par capturado"
                 st.rerun()
 
         with col_info:
             if captured_pair is not None:
-                render_html("""
+                render_html(f"""
                 <div style="font-size:0.85rem; color:#38BDF8; padding:8px 0;">
-                    Par estéreo registrado e congelado para inspeção. Arquivos salvos em <code>data/captures/</code>.
+                    Par ativo (<code>{pair_label}</code>) disponível para inspeção no expansor técnico abaixo.
                 </div>
                 """)
             elif cam_active:
@@ -267,20 +625,56 @@ def render_measure_page() -> None:
             else:
                 render_html("""
                 <div style="font-size:0.85rem; color:#94A3B8; padding:8px 0;">
-                    Dispositivos desconectados. Ative a conexão na barra lateral.
+                    Dispositivos desconectados. Conecte as câmeras na barra lateral ou carregue um par local abaixo.
                 </div>
                 """)
+
+        # Seletor offline de pares locais existentes
+        with st.container():
+            col_src, col_pid, col_btn = st.columns([1.4, 2.2, 1.2])
+            with col_src:
+                offline_src = st.selectbox(
+                    "Origem offline:",
+                    options=["Capturas (data/captures)", "Calibração (data/calibration/pairs)"],
+                    index=0,
+                    key="offline_pair_source",
+                )
+            src_dir = CAPTURES_DIR if offline_src.startswith("Capturas") else CALIB_PAIRS_DIR
+            available_pairs = _list_offline_pairs(src_dir)
+            pair_ids = list(available_pairs.keys())
+
+            with col_pid:
+                chosen_pid = st.selectbox(
+                    "Par estéreo local:",
+                    options=pair_ids if pair_ids else ["(nenhum par encontrado)"],
+                    index=0,
+                    disabled=not pair_ids,
+                    key="offline_pair_id",
+                )
+            with col_btn:
+                st.markdown("<div style='height: 27px;'></div>", unsafe_allow_html=True)
+                if st.button("Carregar par local", width="stretch", disabled=not pair_ids):
+                    paths = available_pairs[chosen_pid]
+                    img_l = cv2.imread(str(paths["left_path"]))
+                    img_r = cv2.imread(str(paths["right_path"]))
+                    if img_l is None or img_r is None:
+                        st.error(f"Falha ao carregar imagens do par {chosen_pid}.")
+                    else:
+                        st.session_state["captured_pair"] = StereoPair(left=img_l, right=img_r)
+                        st.session_state["captured_pair_label"] = chosen_pid
+                        st.rerun()
 
         if captured_pair is not None:
             render_html("""
             <div class="pm-card-subtle" style="margin-top: 12px; margin-bottom: 16px;">
                 <div style="font-weight: 600; color: #F1F5F9; font-size: 0.85rem; margin-bottom: 2px;">
-                    Medição automática por imagem indisponível
+                    Medição dimensional automática ainda não implementada (Issue #4)
                 </div>
                 <div style="color: #94A3B8; font-size: 0.8rem; line-height: 1.4;">
-                    A reconstrução tridimensional e a projeção de Bounding Box sobre o feed dependem
-                    da calibração geométrica estéreo e do cálculo de disparidade.
-                    Para avaliar a lógica de recomendação de embalagens, utilize a aba <strong>Demonstração Manual</strong>.
+                    A retificação, o mapa de disparidade e o mapa de profundidade métrica já estão disponíveis
+                    no expansor <strong>Processamento de visão computacional</strong> abaixo.
+                    A segmentação do objeto, detecção do plano da mesa e estimativa da Bounding Box 3D pertencem à Issue #4.
+                    Para testar o recomendador de embalagens, utilize a aba <strong>Demonstração Manual</strong>.
                 </div>
             </div>
             """)
@@ -290,31 +684,19 @@ def render_measure_page() -> None:
         st.markdown("### Indicadores Dimensionais")
         c1, c2, c3, c4 = st.columns(4)
         with c1:
-            render_html(render_metric_card("Comprimento", "—", "aguardando reconstrução"))
+            render_html(render_metric_card("Comprimento", "—", "aguardando segmentação 3D (Issue #4)"))
         with c2:
-            render_html(render_metric_card("Largura", "—", "aguardando reconstrução"))
+            render_html(render_metric_card("Largura", "—", "aguardando segmentação 3D (Issue #4)"))
         with c3:
-            render_html(render_metric_card("Altura", "—", "aguardando reconstrução"))
+            render_html(render_metric_card("Altura", "—", "aguardando segmentação 3D (Issue #4)"))
         with c4:
-            render_html(render_metric_card("Volume Delimitador", "—", "caixa delimitadora 3D"))
+            render_html(render_metric_card("Volume Delimitador", "—", "caixa delimitadora 3D (Issue #4)"))
 
         # Espaçamento vertical antes da seção técnica
         render_html("<div style='margin-top: 24px;'></div>")
 
-        # Seção expansível de detalhes de visão computacional com ícones específicos
-        with st.expander("Processamento de visão computacional", expanded=False):
-            render_html("""
-            <div style="font-size:0.82rem; color:#94A3B8; margin-bottom:0.85rem;">
-                Visualizações técnicas intermediárias do pipeline estéreo tridimensional.
-            </div>
-            """)
-            col_t1, col_t2, col_t3 = st.columns(3)
-            with col_t1:
-                render_html(render_camera_viewport_placeholder("Imagens Retificadas", "Aguardando calibração epipolar", kind="rectified"))
-            with col_t2:
-                render_html(render_camera_viewport_placeholder("Mapa de Disparidade", "Aguardando correspondência estéreo", kind="disparity"))
-            with col_t3:
-                render_html(render_camera_viewport_placeholder("Nuvem de Pontos 3D", "Aguardando triangulação", kind="pointcloud"))
+        # Expansor técnico com o pipeline da Issue #3
+        _render_cv_pipeline_expander(captured_pair, pair_label)
 
     # ------------------------------------------------------------------------
     # ABA 2: Demonstração Manual

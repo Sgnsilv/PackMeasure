@@ -36,6 +36,31 @@ from src.capture import (
     StereoCaptureError,
     StereoPair,
 )
+from src.depth import (
+    DepthConfig,
+    DepthConfigError,
+    DepthError,
+    DepthFormulaMetadata,
+    DepthResult,
+    DepthStats,
+    compute_depth_stats,
+    estimate_depth,
+    render_depth_visualization,
+)
+from src.disparity import (
+    SGBM_MODES,
+    DisparityConfigError,
+    DisparityError,
+    DisparityRangeEstimate,
+    DisparityResult,
+    DisparityStats,
+    LRCValidationResult,
+    SGBMConfig,
+    compute_disparity,
+    compute_disparity_stats,
+    estimate_disparity_range,
+    render_disparity_visualization,
+)
 from src.packaging import (
     DEFAULT_MARGIN_PER_FACE,
     DEFAULT_MIN_OCCUPANCY_THRESHOLD,
@@ -52,6 +77,19 @@ from src.packaging import (
     PackageStatus,
     PackagingError,
     RecommendationResult,
+)
+from src.rectification import (
+    EpipolarAlignmentStats,
+    RectificationConfig,
+    RectificationConfigError,
+    RectificationError,
+    RectificationMaps,
+    RectificationResult,
+    ResolutionMismatchError,
+    StereoRectifier,
+    create_epipolar_comparison_image,
+    evaluate_chessboard_rectification_alignment,
+    evaluate_pair_chessboard_alignment,
 )
 
 __all__ = [
@@ -105,4 +143,39 @@ __all__ = [
     "ensure_corner_ordering_consistency",
     "list_saved_calibration_pairs",
     "save_calibration_pair_to_disk",
+    # Módulo de retificação
+    "EpipolarAlignmentStats",
+    "RectificationConfig",
+    "RectificationConfigError",
+    "RectificationError",
+    "RectificationMaps",
+    "RectificationResult",
+    "ResolutionMismatchError",
+    "StereoRectifier",
+    "create_epipolar_comparison_image",
+    "evaluate_chessboard_rectification_alignment",
+    "evaluate_pair_chessboard_alignment",
+    # Módulo de disparidade
+    "SGBM_MODES",
+    "DisparityConfigError",
+    "DisparityError",
+    "DisparityRangeEstimate",
+    "DisparityResult",
+    "DisparityStats",
+    "LRCValidationResult",
+    "SGBMConfig",
+    "compute_disparity",
+    "compute_disparity_stats",
+    "estimate_disparity_range",
+    "render_disparity_visualization",
+    # Módulo de profundidade
+    "DepthConfig",
+    "DepthConfigError",
+    "DepthError",
+    "DepthFormulaMetadata",
+    "DepthResult",
+    "DepthStats",
+    "compute_depth_stats",
+    "estimate_depth",
+    "render_depth_visualization",
 ]
