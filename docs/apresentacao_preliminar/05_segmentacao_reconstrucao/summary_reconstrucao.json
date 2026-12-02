@@ -1,0 +1,446 @@
+{
+  "experimental_context": {
+    "active_calibration": "data/calibration/stereo_calibration.npz",
+    "baseline_cm": 21.8837,
+    "old_object_captures_used": false,
+    "dimensional_accuracy_validated": false,
+    "physical_validation_pending_issue": 8
+  },
+  "real_pairs_experiment_B": [
+    {
+      "pair_id": "calib_20261128_202719_572",
+      "dataset_type": "real_calibration_session_experiment_B",
+      "note": "Par da sessao de calibracao (Exp B). Nao representa mesa definitiva nem validacao fisica.",
+      "chessboard_plane": {
+        "points_used": 54,
+        "normal": [
+          0.15267,
+          -0.80125,
+          -0.57853
+        ],
+        "d_m": 0.29059,
+        "rmse_mm": 0.547,
+        "mae_mm": 0.436,
+        "max_residual_mm": 1.161,
+        "epipolar_median_abs_dy_px": 0.336,
+        "corner_spacing_rmse_mm": 0.196,
+        "thickness_5mm_shift_measured_mm": 5.0
+      },
+      "persistence_checks": {
+        "diagnostic_ref_rejected_as_physical": true,
+        "compatible_with_exp_B": true,
+        "compatibility_status": "confirmed_by_metadata",
+        "physical_immobility_verified": false,
+        "rejected_wrong_setup_id": true,
+        "rejected_with_exp_D": true,
+        "rejected_after_invalidation": true
+      },
+      "roi_cloud_metrics": {
+        "scene_points": 86153,
+        "roi_visual_area_px": 55945,
+        "roi_valid_depth_px": 20492,
+        "roi_depth_coverage_pct": 36.63,
+        "roi_cloud_points": 20492,
+        "traceability_2d_3d_exact": true,
+        "filter_steps": [
+          {
+            "step": "finite_and_bounds",
+            "in": 20492,
+            "out": 20492,
+            "removed": 0
+          },
+          {
+            "step": "below_plane_rejection",
+            "in": 20492,
+            "out": 12108,
+            "removed": 8384
+          },
+          {
+            "step": "plane_point_removal",
+            "in": 12108,
+            "out": 219,
+            "removed": 11889
+          },
+          {
+            "step": "statistical_outlier_removal",
+            "in": 219,
+            "out": 215,
+            "removed": 4
+          },
+          {
+            "step": "small_cluster_removal",
+            "in": 215,
+            "out": 215,
+            "removed": 0
+          }
+        ]
+      },
+      "dense_ransac_vs_triangulated_board": {
+        "ransac_success": true,
+        "ransac_inliers": 12787,
+        "ransac_rmse_mm": 2.175,
+        "normal_angle_error_deg": 1.004,
+        "centroid_distance_mm": 1.064,
+        "offset_diff_mm": 6.603
+      }
+    },
+    {
+      "pair_id": "calib_20261128_202801_637",
+      "dataset_type": "real_calibration_session_experiment_B",
+      "note": "Par da sessao de calibracao (Exp B). Nao representa mesa definitiva nem validacao fisica.",
+      "chessboard_plane": {
+        "points_used": 54,
+        "normal": [
+          0.1352,
+          -0.8172,
+          -0.56028
+        ],
+        "d_m": 0.28544,
+        "rmse_mm": 0.505,
+        "mae_mm": 0.419,
+        "max_residual_mm": 1.12,
+        "epipolar_median_abs_dy_px": 0.372,
+        "corner_spacing_rmse_mm": 0.2,
+        "thickness_5mm_shift_measured_mm": 5.0
+      },
+      "persistence_checks": {
+        "diagnostic_ref_rejected_as_physical": true,
+        "compatible_with_exp_B": true,
+        "compatibility_status": "confirmed_by_metadata",
+        "physical_immobility_verified": false,
+        "rejected_wrong_setup_id": true,
+        "rejected_with_exp_D": true,
+        "rejected_after_invalidation": true
+      },
+      "roi_cloud_metrics": {
+        "scene_points": 111016,
+        "roi_visual_area_px": 66372,
+        "roi_valid_depth_px": 20116,
+        "roi_depth_coverage_pct": 30.31,
+        "roi_cloud_points": 20116,
+        "traceability_2d_3d_exact": true,
+        "filter_steps": [
+          {
+            "step": "finite_and_bounds",
+            "in": 20116,
+            "out": 20116,
+            "removed": 0
+          },
+          {
+            "step": "below_plane_rejection",
+            "in": 20116,
+            "out": 11606,
+            "removed": 8510
+          },
+          {
+            "step": "plane_point_removal",
+            "in": 11606,
+            "out": 2,
+            "removed": 11604
+          },
+          {
+            "step": "statistical_outlier_removal",
+            "in": 2,
+            "out": 2,
+            "removed": 0
+          },
+          {
+            "step": "small_cluster_removal",
+            "in": 2,
+            "out": 2,
+            "removed": 0
+          }
+        ]
+      },
+      "dense_ransac_vs_triangulated_board": {
+        "ransac_success": true,
+        "ransac_inliers": 12501,
+        "ransac_rmse_mm": 2.086,
+        "normal_angle_error_deg": 0.442,
+        "centroid_distance_mm": 1.618,
+        "offset_diff_mm": 3.689
+      }
+    },
+    {
+      "pair_id": "calib_20261128_203533_412",
+      "dataset_type": "real_calibration_session_experiment_B",
+      "note": "Par da sessao de calibracao (Exp B). Nao representa mesa definitiva nem validacao fisica.",
+      "chessboard_plane": {
+        "points_used": 54,
+        "normal": [
+          0.16328,
+          -0.56155,
+          -0.81117
+        ],
+        "d_m": 0.34998,
+        "rmse_mm": 1.027,
+        "mae_mm": 0.841,
+        "max_residual_mm": 2.467,
+        "epipolar_median_abs_dy_px": 0.977,
+        "corner_spacing_rmse_mm": 0.153,
+        "thickness_5mm_shift_measured_mm": 5.0
+      },
+      "persistence_checks": {
+        "diagnostic_ref_rejected_as_physical": true,
+        "compatible_with_exp_B": true,
+        "compatibility_status": "confirmed_by_metadata",
+        "physical_immobility_verified": false,
+        "rejected_wrong_setup_id": true,
+        "rejected_with_exp_D": true,
+        "rejected_after_invalidation": true
+      },
+      "roi_cloud_metrics": {
+        "scene_points": 130679,
+        "roi_visual_area_px": 65600,
+        "roi_valid_depth_px": 26202,
+        "roi_depth_coverage_pct": 39.94,
+        "roi_cloud_points": 26202,
+        "traceability_2d_3d_exact": true,
+        "filter_steps": [
+          {
+            "step": "finite_and_bounds",
+            "in": 26202,
+            "out": 26202,
+            "removed": 0
+          },
+          {
+            "step": "below_plane_rejection",
+            "in": 26202,
+            "out": 18095,
+            "removed": 8107
+          },
+          {
+            "step": "plane_point_removal",
+            "in": 18095,
+            "out": 4027,
+            "removed": 14068
+          },
+          {
+            "step": "statistical_outlier_removal",
+            "in": 4027,
+            "out": 3984,
+            "removed": 43
+          },
+          {
+            "step": "small_cluster_removal",
+            "in": 3984,
+            "out": 3984,
+            "removed": 0
+          }
+        ]
+      },
+      "dense_ransac_vs_triangulated_board": {
+        "ransac_success": true,
+        "ransac_inliers": 17528,
+        "ransac_rmse_mm": 2.895,
+        "normal_angle_error_deg": 1.301,
+        "centroid_distance_mm": 1.425,
+        "offset_diff_mm": 0.545
+      }
+    }
+  ],
+  "synthetic_scenarios": {
+    "S1_synthetic_box_and_plane": {
+      "synthetic": true,
+      "box_gt_m": [
+        0.16,
+        0.12,
+        0.08
+      ],
+      "noise_std_mm": 1.5,
+      "injected_artifacts": {
+        "outliers": 25,
+        "below_plane": 20,
+        "spurious_cluster": 25
+      },
+      "bg_sub_visual_area_px": 28106,
+      "bg_sub_depth_coverage_pct": 96.41,
+      "color_intensity_visual_area_px": 28144,
+      "plane_comparison": {
+        "normal_angle_error_deg": 0.0017,
+        "unsigned_angle_error_deg": 0.0017,
+        "centroid_to_gt_distance_m": 0.0,
+        "offset_diff_m": 0.0
+      },
+      "plane_rmse_mm": 0.778,
+      "initial_points": 27097,
+      "final_points": 25394,
+      "removed_by_step": {
+        "finite_and_bounds": 0,
+        "below_plane_rejection": 5,
+        "plane_point_removal": 1641,
+        "statistical_outlier_removal": 32,
+        "small_cluster_removal": 25
+      },
+      "gt_max_height_mm": 81.8,
+      "filtered_max_height_mm": 83.04,
+      "gt_xyz_span_mm": [
+        121.33,
+        141.91,
+        145.98
+      ],
+      "filtered_xyz_span_mm": [
+        121.33,
+        141.91,
+        145.98
+      ],
+      "eligibility_status": "eligible_algorithmic",
+      "eligible_for_measurement": true,
+      "background_compatibility_status": "confirmed_by_metadata"
+    },
+    "S2_synthetic_tilted_plane": {
+      "synthetic": true,
+      "gt_normal": [
+        0.25882,
+        -0.87543,
+        -0.40822
+      ],
+      "est_normal": [
+        0.25882,
+        -0.87545,
+        -0.40817
+      ],
+      "plane_comparison": {
+        "normal_angle_error_deg": 0.0029,
+        "unsigned_angle_error_deg": 0.0029,
+        "centroid_to_gt_distance_m": 0.0,
+        "offset_diff_m": 0.0
+      },
+      "plane_rmse_mm": 0.842,
+      "initial_points": 16063,
+      "final_points": 14441,
+      "removed_by_step": {
+        "finite_and_bounds": 0,
+        "below_plane_rejection": 6,
+        "plane_point_removal": 1558,
+        "statistical_outlier_removal": 33,
+        "small_cluster_removal": 25
+      }
+    },
+    "S3_synthetic_object_face_trap": {
+      "synthetic": true,
+      "table_points": 900,
+      "object_top_face_points": 1800,
+      "ransac_success": true,
+      "peel_attempt_used": 1,
+      "warnings": [
+        "RANSAC executado sem máscara do objeto nem captura de fundo vazio; faces planas do objeto podem competir com o plano de apoio.",
+        "Tentativa 1: plano candidato rejeitado por posicionar 18.2% do objeto abaixo do plano (provável face superior/frontal do objeto)."
+      ],
+      "recovered_table_comparison": {
+        "normal_angle_error_deg": 0.0052,
+        "unsigned_angle_error_deg": 0.0052,
+        "centroid_to_gt_distance_m": 0.0,
+        "offset_diff_m": 0.0
+      }
+    },
+    "S4_synthetic_insufficient_or_degenerate": {
+      "synthetic": true,
+      "sparse_12_pts": {
+        "success": false,
+        "plane_is_none": true,
+        "failure_reason": "Pontos candidatos insuficientes para RANSAC (12 < mínimo 50)."
+      },
+      "collinear_400_pts": {
+        "success": false,
+        "plane_is_none": true,
+        "failure_reason": "RANSAC não encontrou hipótese planar não colinear."
+      }
+    },
+    "S5_synthetic_ambiguous_segmentation": {
+      "synthetic": true,
+      "num_candidates": 3,
+      "selected_area_px": 10201,
+      "selected_touches_border": false,
+      "largest_candidate_area_px": 14833,
+      "rejected_largest_border_artifact": true,
+      "is_ambiguous": true,
+      "warnings": [
+        "Segmentação potencialmente ambígua: 2 componentes competitivas encontradas (selecionada: 10201 px, maior competidora: 6881 px). Considere delimitar uma ROI manual."
+      ]
+    }
+  },
+  "review_security_checks": {
+    "1_board_thickness_compensation": {
+      "synthetic": true,
+      "thickness_mm": 6.0,
+      "d_board_m": 0.302357,
+      "d_table_m": 0.308357,
+      "d_table_minus_d_board_mm": 6.0,
+      "board_signed_height_above_table_mm": 6.0,
+      "table_signed_height_above_table_mm": 0.0,
+      "origin_positive_side_d_table_gt_d_board": true
+    },
+    "2_plane_reference_other_session": {
+      "unconfirmed_physical_creation_blocked": true,
+      "accepted_same_session_status": "confirmed_by_metadata",
+      "physical_immobility_verified": false,
+      "rejected_other_session": true,
+      "other_session_reason": "Identificador de montagem 'sessao_A' diverge da sessão ativa 'sessao_B'."
+    },
+    "3_incompatible_background_for_ransac": {
+      "synthetic": true,
+      "divergent_cache_key": {
+        "bg_compat_status": "known_incompatible",
+        "plane_success": false,
+        "eligible": false,
+        "blocking_codes": [
+          "no_valid_support_plane",
+          "known_geometric_incompatibility"
+        ]
+      },
+      "divergent_setup_id": {
+        "bg_compat_status": "known_incompatible",
+        "plane_success": false,
+        "eligible": false,
+        "blocking_codes": [
+          "no_valid_support_plane",
+          "known_geometric_incompatibility"
+        ]
+      },
+      "legacy_without_setup_id": {
+        "bg_compat_status": "unknown_physical_compatibility",
+        "plane_success": true,
+        "eligible": true,
+        "advisory_warnings_count": 2
+      }
+    },
+    "4_ambiguous_segmentation_eligibility": {
+      "synthetic": true,
+      "is_ambiguous": true,
+      "visual_mask_generated": true,
+      "eligible": false,
+      "blocking_codes": [
+        "ambiguous_segmentation"
+      ]
+    },
+    "5_missing_plane_eligibility": {
+      "synthetic": true,
+      "plane_available": false,
+      "filtered_points_available": 26770,
+      "eligible": false,
+      "blocking_codes": [
+        "no_valid_support_plane"
+      ]
+    },
+    "6_insufficient_cloud_eligibility": {
+      "synthetic": true,
+      "final_points": 40,
+      "coverage_pct": 2.62,
+      "eligible": false,
+      "blocking_codes": [
+        "empty_or_insufficient_cloud",
+        "critically_low_depth_coverage"
+      ]
+    },
+    "7_valid_synthetic_eligibility": {
+      "synthetic": true,
+      "eligible": true,
+      "status": "eligible_algorithmic",
+      "blocking_codes": [],
+      "dimensional_accuracy_validated": false,
+      "background_compat_status": "confirmed_by_metadata",
+      "final_points": 25085
+    }
+  }
+}

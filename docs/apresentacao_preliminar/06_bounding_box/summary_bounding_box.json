@@ -1,0 +1,1189 @@
+{
+  "issue": "#5 - Bounding Box 3D e estimativa de dimensoes",
+  "disclaimer": "Resultados gerados offline com cenarios SINTETICOS controlados e diagnostico geometrico auxiliar. NAO comprovam precisao dimensional fisica da bancada definitiva (Issue #8).",
+  "scenarios": {
+    "S1_aligned_box": {
+      "scenario": "S1_aligned_box",
+      "synthetic": true,
+      "status": "measured",
+      "success": true,
+      "quality_status": "estimated_no_critical_alerts",
+      "automatic_recommendation_allowed": true,
+      "requires_operator_review": false,
+      "review_codes": [],
+      "review_reasons": [],
+      "informational_warnings": [],
+      "boundary_truncation": {
+        "touches_image_border": false,
+        "touches_roi_border": false,
+        "edges_touched": []
+      },
+      "incomplete_coverage_indicators": [],
+      "known_dimensions_cm": [
+        16.0,
+        12.0,
+        8.0
+      ],
+      "known_bounding_volume_cm3": 1536.0,
+      "known_bounding_volume_liters": 1.536,
+      "points_used": 30340,
+      "warnings": [
+        "Compatibilidade do fundo confirmada por metadados de sessão e retificação; igualdade de chaves não comprova que as câmeras permaneceram fisicamente fixas."
+      ],
+      "blocking_reasons": [],
+      "compute_time_ms": 9.482,
+      "estimated_dimensions_cm": [
+        15.998,
+        11.891,
+        8.0
+      ],
+      "abs_error_mm": [
+        0.018,
+        1.093,
+        0.0
+      ],
+      "rel_error_pct": [
+        0.01,
+        0.91,
+        0.0
+      ],
+      "estimated_bounding_volume_cm3": 1521.84,
+      "estimated_bounding_volume_liters": 1.5218,
+      "orientation_deg": 0.0,
+      "orientation_deg_mod90": 0.0,
+      "is_nearly_square": false,
+      "coherence_ok": true,
+      "recommendation_id": "caixa_m",
+      "recommendation_context": "demonstracao_sintetica"
+    },
+    "S2_rotated_box": {
+      "synthetic": true,
+      "rotations": [
+        {
+          "scenario": "S2_yaw_0deg",
+          "synthetic": true,
+          "status": "measured",
+          "success": true,
+          "quality_status": "estimated_no_critical_alerts",
+          "automatic_recommendation_allowed": true,
+          "requires_operator_review": false,
+          "review_codes": [],
+          "review_reasons": [],
+          "informational_warnings": [],
+          "boundary_truncation": {
+            "touches_image_border": false,
+            "touches_roi_border": false,
+            "edges_touched": []
+          },
+          "incomplete_coverage_indicators": [],
+          "known_dimensions_cm": [
+            16.0,
+            12.0,
+            8.0
+          ],
+          "known_bounding_volume_cm3": 1536.0,
+          "known_bounding_volume_liters": 1.536,
+          "points_used": 30340,
+          "warnings": [
+            "Compatibilidade do fundo confirmada por metadados de sessão e retificação; igualdade de chaves não comprova que as câmeras permaneceram fisicamente fixas."
+          ],
+          "blocking_reasons": [],
+          "compute_time_ms": 13.86,
+          "estimated_dimensions_cm": [
+            15.998,
+            11.891,
+            8.0
+          ],
+          "abs_error_mm": [
+            0.018,
+            1.093,
+            0.0
+          ],
+          "rel_error_pct": [
+            0.01,
+            0.91,
+            0.0
+          ],
+          "estimated_bounding_volume_cm3": 1521.84,
+          "estimated_bounding_volume_liters": 1.5218,
+          "orientation_deg": 0.0,
+          "orientation_deg_mod90": 0.0,
+          "is_nearly_square": false,
+          "coherence_ok": true,
+          "recommendation_id": "caixa_m",
+          "recommendation_context": "demonstracao_sintetica",
+          "yaw_input_deg": 0.0
+        },
+        {
+          "scenario": "S2_yaw_30deg",
+          "synthetic": true,
+          "status": "measured",
+          "success": true,
+          "quality_status": "estimated_no_critical_alerts",
+          "automatic_recommendation_allowed": true,
+          "requires_operator_review": false,
+          "review_codes": [],
+          "review_reasons": [],
+          "informational_warnings": [],
+          "boundary_truncation": {
+            "touches_image_border": false,
+            "touches_roi_border": false,
+            "edges_touched": []
+          },
+          "incomplete_coverage_indicators": [],
+          "known_dimensions_cm": [
+            16.0,
+            12.0,
+            8.0
+          ],
+          "known_bounding_volume_cm3": 1536.0,
+          "known_bounding_volume_liters": 1.536,
+          "points_used": 31714,
+          "warnings": [
+            "Compatibilidade do fundo confirmada por metadados de sessão e retificação; igualdade de chaves não comprova que as câmeras permaneceram fisicamente fixas."
+          ],
+          "blocking_reasons": [],
+          "compute_time_ms": 11.058,
+          "estimated_dimensions_cm": [
+            15.999,
+            12.0,
+            8.0
+          ],
+          "abs_error_mm": [
+            0.007,
+            0.002,
+            0.0
+          ],
+          "rel_error_pct": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "estimated_bounding_volume_cm3": 1535.91,
+          "estimated_bounding_volume_liters": 1.5359,
+          "orientation_deg": 30.0,
+          "orientation_deg_mod90": 30.0,
+          "is_nearly_square": false,
+          "coherence_ok": true,
+          "recommendation_id": "caixa_m",
+          "recommendation_context": "demonstracao_sintetica",
+          "yaw_input_deg": 30.0
+        },
+        {
+          "scenario": "S2_yaw_45deg",
+          "synthetic": true,
+          "status": "measured",
+          "success": true,
+          "quality_status": "estimated_no_critical_alerts",
+          "automatic_recommendation_allowed": true,
+          "requires_operator_review": false,
+          "review_codes": [],
+          "review_reasons": [],
+          "informational_warnings": [],
+          "boundary_truncation": {
+            "touches_image_border": false,
+            "touches_roi_border": false,
+            "edges_touched": []
+          },
+          "incomplete_coverage_indicators": [],
+          "known_dimensions_cm": [
+            16.0,
+            12.0,
+            8.0
+          ],
+          "known_bounding_volume_cm3": 1536.0,
+          "known_bounding_volume_liters": 1.536,
+          "points_used": 31657,
+          "warnings": [
+            "Compatibilidade do fundo confirmada por metadados de sessão e retificação; igualdade de chaves não comprova que as câmeras permaneceram fisicamente fixas."
+          ],
+          "blocking_reasons": [],
+          "compute_time_ms": 9.495,
+          "estimated_dimensions_cm": [
+            15.997,
+            11.999,
+            8.0
+          ],
+          "abs_error_mm": [
+            0.026,
+            0.014,
+            0.0
+          ],
+          "rel_error_pct": [
+            0.02,
+            0.01,
+            0.0
+          ],
+          "estimated_bounding_volume_cm3": 1535.56,
+          "estimated_bounding_volume_liters": 1.5356,
+          "orientation_deg": 45.0,
+          "orientation_deg_mod90": 45.0,
+          "is_nearly_square": false,
+          "coherence_ok": true,
+          "recommendation_id": "caixa_m",
+          "recommendation_context": "demonstracao_sintetica",
+          "yaw_input_deg": 45.0
+        },
+        {
+          "scenario": "S2_yaw_60deg",
+          "synthetic": true,
+          "status": "measured",
+          "success": true,
+          "quality_status": "estimated_no_critical_alerts",
+          "automatic_recommendation_allowed": true,
+          "requires_operator_review": false,
+          "review_codes": [],
+          "review_reasons": [],
+          "informational_warnings": [],
+          "boundary_truncation": {
+            "touches_image_border": false,
+            "touches_roi_border": false,
+            "edges_touched": []
+          },
+          "incomplete_coverage_indicators": [],
+          "known_dimensions_cm": [
+            16.0,
+            12.0,
+            8.0
+          ],
+          "known_bounding_volume_cm3": 1536.0,
+          "known_bounding_volume_liters": 1.536,
+          "points_used": 30612,
+          "warnings": [
+            "Compatibilidade do fundo confirmada por metadados de sessão e retificação; igualdade de chaves não comprova que as câmeras permaneceram fisicamente fixas."
+          ],
+          "blocking_reasons": [],
+          "compute_time_ms": 9.166,
+          "estimated_dimensions_cm": [
+            15.998,
+            11.999,
+            8.0
+          ],
+          "abs_error_mm": [
+            0.023,
+            0.005,
+            0.0
+          ],
+          "rel_error_pct": [
+            0.01,
+            0.0,
+            0.0
+          ],
+          "estimated_bounding_volume_cm3": 1535.71,
+          "estimated_bounding_volume_liters": 1.5357,
+          "orientation_deg": 60.0,
+          "orientation_deg_mod90": 60.0,
+          "is_nearly_square": false,
+          "coherence_ok": true,
+          "recommendation_id": "caixa_m",
+          "recommendation_context": "demonstracao_sintetica",
+          "yaw_input_deg": 60.0
+        },
+        {
+          "scenario": "S2_yaw_90deg",
+          "synthetic": true,
+          "status": "measured",
+          "success": true,
+          "quality_status": "estimated_no_critical_alerts",
+          "automatic_recommendation_allowed": true,
+          "requires_operator_review": false,
+          "review_codes": [],
+          "review_reasons": [],
+          "informational_warnings": [],
+          "boundary_truncation": {
+            "touches_image_border": false,
+            "touches_roi_border": false,
+            "edges_touched": []
+          },
+          "incomplete_coverage_indicators": [],
+          "known_dimensions_cm": [
+            16.0,
+            12.0,
+            8.0
+          ],
+          "known_bounding_volume_cm3": 1536.0,
+          "known_bounding_volume_liters": 1.536,
+          "points_used": 27140,
+          "warnings": [
+            "Compatibilidade do fundo confirmada por metadados de sessão e retificação; igualdade de chaves não comprova que as câmeras permaneceram fisicamente fixas."
+          ],
+          "blocking_reasons": [],
+          "compute_time_ms": 14.001,
+          "estimated_dimensions_cm": [
+            15.805,
+            12.0,
+            8.0
+          ],
+          "abs_error_mm": [
+            1.955,
+            0.004,
+            0.0
+          ],
+          "rel_error_pct": [
+            1.22,
+            0.0,
+            0.0
+          ],
+          "estimated_bounding_volume_cm3": 1517.19,
+          "estimated_bounding_volume_liters": 1.5172,
+          "orientation_deg": 90.0,
+          "orientation_deg_mod90": 0.0,
+          "is_nearly_square": false,
+          "coherence_ok": true,
+          "recommendation_id": "caixa_m",
+          "recommendation_context": "demonstracao_sintetica",
+          "yaw_input_deg": 90.0
+        }
+      ],
+      "square_base": [
+        {
+          "scenario": "S2_square_0deg",
+          "synthetic": true,
+          "status": "measured",
+          "success": true,
+          "quality_status": "estimated_no_critical_alerts",
+          "automatic_recommendation_allowed": true,
+          "requires_operator_review": false,
+          "review_codes": [],
+          "review_reasons": [],
+          "informational_warnings": [],
+          "boundary_truncation": {
+            "touches_image_border": false,
+            "touches_roi_border": false,
+            "edges_touched": []
+          },
+          "incomplete_coverage_indicators": [],
+          "known_dimensions_cm": [
+            12.0,
+            12.0,
+            8.0
+          ],
+          "known_bounding_volume_cm3": 1152.0,
+          "known_bounding_volume_liters": 1.152,
+          "points_used": 22760,
+          "warnings": [
+            "Compatibilidade do fundo confirmada por metadados de sessão e retificação; igualdade de chaves não comprova que as câmeras permaneceram fisicamente fixas."
+          ],
+          "blocking_reasons": [],
+          "compute_time_ms": 7.583,
+          "estimated_dimensions_cm": [
+            11.997,
+            11.891,
+            8.0
+          ],
+          "abs_error_mm": [
+            0.028,
+            1.093,
+            0.0
+          ],
+          "rel_error_pct": [
+            0.02,
+            0.91,
+            0.0
+          ],
+          "estimated_bounding_volume_cm3": 1141.24,
+          "estimated_bounding_volume_liters": 1.1412,
+          "orientation_deg": 0.0,
+          "orientation_deg_mod90": 0.0,
+          "is_nearly_square": true,
+          "coherence_ok": true,
+          "recommendation_id": "caixa_m",
+          "recommendation_context": "demonstracao_sintetica",
+          "yaw_input_deg": 0.0
+        },
+        {
+          "scenario": "S2_square_45deg",
+          "synthetic": true,
+          "status": "measured",
+          "success": true,
+          "quality_status": "estimated_no_critical_alerts",
+          "automatic_recommendation_allowed": true,
+          "requires_operator_review": false,
+          "review_codes": [],
+          "review_reasons": [],
+          "informational_warnings": [],
+          "boundary_truncation": {
+            "touches_image_border": false,
+            "touches_roi_border": false,
+            "edges_touched": []
+          },
+          "incomplete_coverage_indicators": [],
+          "known_dimensions_cm": [
+            12.0,
+            12.0,
+            8.0
+          ],
+          "known_bounding_volume_cm3": 1152.0,
+          "known_bounding_volume_liters": 1.152,
+          "points_used": 25528,
+          "warnings": [
+            "Compatibilidade do fundo confirmada por metadados de sessão e retificação; igualdade de chaves não comprova que as câmeras permaneceram fisicamente fixas."
+          ],
+          "blocking_reasons": [],
+          "compute_time_ms": 9.208,
+          "estimated_dimensions_cm": [
+            12.0,
+            12.0,
+            8.0
+          ],
+          "abs_error_mm": [
+            0.004,
+            0.004,
+            0.0
+          ],
+          "rel_error_pct": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "estimated_bounding_volume_cm3": 1151.92,
+          "estimated_bounding_volume_liters": 1.1519,
+          "orientation_deg": 45.0,
+          "orientation_deg_mod90": 45.0,
+          "is_nearly_square": true,
+          "coherence_ok": true,
+          "recommendation_id": "caixa_m",
+          "recommendation_context": "demonstracao_sintetica",
+          "yaw_input_deg": 45.0
+        }
+      ],
+      "invariance_spread_mm": {
+        "length_span_mm": 1.94,
+        "width_span_mm": 1.09,
+        "height_span_mm": 0.0
+      }
+    },
+    "S3_tilted_plane": {
+      "scenario": "S3_tilted_plane",
+      "synthetic": true,
+      "status": "measured",
+      "success": true,
+      "quality_status": "estimated_no_critical_alerts",
+      "automatic_recommendation_allowed": true,
+      "requires_operator_review": false,
+      "review_codes": [],
+      "review_reasons": [],
+      "informational_warnings": [],
+      "boundary_truncation": {
+        "touches_image_border": false,
+        "touches_roi_border": false,
+        "edges_touched": []
+      },
+      "incomplete_coverage_indicators": [],
+      "known_dimensions_cm": [
+        16.0,
+        12.0,
+        8.0
+      ],
+      "known_bounding_volume_cm3": 1536.0,
+      "known_bounding_volume_liters": 1.536,
+      "points_used": 26084,
+      "warnings": [],
+      "blocking_reasons": [],
+      "compute_time_ms": 9.009,
+      "estimated_dimensions_cm": [
+        15.999,
+        11.997,
+        8.0
+      ],
+      "abs_error_mm": [
+        0.006,
+        0.029,
+        0.0
+      ],
+      "rel_error_pct": [
+        0.0,
+        0.02,
+        0.0
+      ],
+      "estimated_bounding_volume_cm3": 1535.58,
+      "estimated_bounding_volume_liters": 1.5356,
+      "orientation_deg": 25.0,
+      "orientation_deg_mod90": 25.0,
+      "is_nearly_square": false,
+      "coherence_ok": true,
+      "recommendation_id": "caixa_m",
+      "recommendation_context": "demonstracao_sintetica",
+      "camera_axis_aabb_cm": [
+        20.92,
+        13.91,
+        17.09
+      ],
+      "camera_z_span_cm": 17.09
+    },
+    "S4_noise_and_outliers": {
+      "synthetic": true,
+      "noise_std_mm": 1.5,
+      "injected_artifacts": {
+        "outliers": 25,
+        "below_plane": 20,
+        "spurious_cluster": 25
+      },
+      "before_filtering": {
+        "scenario": "S4_before_filtering",
+        "synthetic": true,
+        "status": "measured",
+        "success": true,
+        "quality_status": "estimated_requires_review",
+        "automatic_recommendation_allowed": false,
+        "requires_operator_review": true,
+        "review_codes": [
+          "sparse_extremity_support",
+          "significant_percentile_discrepancy"
+        ],
+        "review_reasons": [
+          "Extremidade(s) sustentada(s) por poucos pontos (width_neg_end, top_h_max): risco de outlier pontual ou borda esparsa deformando a OBB.",
+          "Discrepância relevante entre extensão observada e estimativa robusta por percentis (P2–P98): máx Δ = 213.4 mm (72.4%). Possível influência de outliers residuais ou cobertura incompleta nas extremidades; dimensões observadas mantidas por segurança."
+        ],
+        "informational_warnings": [
+          "Detectados 6 ponto(s) (0.0%) abaixo da tolerância do plano de apoio (min h = -29.6 mm < -5.0 mm)."
+        ],
+        "boundary_truncation": {
+          "touches_image_border": false,
+          "touches_roi_border": false,
+          "edges_touched": []
+        },
+        "incomplete_coverage_indicators": [
+          "poucos_pontos_no_topo"
+        ],
+        "known_dimensions_cm": [
+          16.0,
+          12.0,
+          8.0
+        ],
+        "known_bounding_volume_cm3": 1536.0,
+        "known_bounding_volume_liters": 1.536,
+        "points_used": 31537,
+        "warnings": [
+          "Detectados 6 ponto(s) (0.0%) abaixo da tolerância do plano de apoio (min h = -29.6 mm < -5.0 mm).",
+          "Extremidade(s) sustentada(s) por poucos pontos (width_neg_end, top_h_max): risco de outlier pontual ou borda esparsa deformando a OBB.",
+          "Discrepância relevante entre extensão observada e estimativa robusta por percentis (P2–P98): máx Δ = 213.4 mm (72.4%). Possível influência de outliers residuais ou cobertura incompleta nas extremidades; dimensões observadas mantidas por segurança.",
+          "Compatibilidade do fundo confirmada por metadados de sessão e retificação; igualdade de chaves não comprova que as câmeras permaneceram fisicamente fixas."
+        ],
+        "blocking_reasons": [],
+        "compute_time_ms": 9.576,
+        "estimated_dimensions_cm": [
+          28.429,
+          23.832,
+          29.469
+        ],
+        "abs_error_mm": [
+          124.292,
+          118.324,
+          214.692
+        ],
+        "rel_error_pct": [
+          77.68,
+          98.6,
+          268.37
+        ],
+        "estimated_bounding_volume_cm3": 19966.49,
+        "estimated_bounding_volume_liters": 19.9665,
+        "orientation_deg": 110.0,
+        "orientation_deg_mod90": 20.0,
+        "is_nearly_square": false,
+        "coherence_ok": true,
+        "recommendation_id": null,
+        "recommendation_context": "requires_review_suppressed",
+        "robust_comparison": {
+          "lower_percentile": 2.0,
+          "upper_percentile": 98.0,
+          "observed_dimensions_cm": [
+            28.429,
+            23.832,
+            29.469
+          ],
+          "robust_dimensions_cm": [
+            15.809,
+            11.955,
+            8.134
+          ],
+          "abs_diff_mm": [
+            126.202,
+            118.777,
+            213.357
+          ],
+          "rel_diff_pct": [
+            44.39,
+            49.84,
+            72.4
+          ],
+          "max_abs_diff_mm": 213.357,
+          "max_rel_diff_pct": 72.4,
+          "has_significant_discrepancy": true,
+          "note": "Estimativa por percentis exibida apenas para diagnóstico de sensibilidade a outliers; a dimensão oficial preservada é a extensão observada da nuvem filtrada."
+        }
+      },
+      "after_filtering": {
+        "scenario": "S4_after_filtering",
+        "synthetic": true,
+        "status": "measured",
+        "success": true,
+        "quality_status": "estimated_requires_review",
+        "automatic_recommendation_allowed": false,
+        "requires_operator_review": true,
+        "review_codes": [
+          "significant_percentile_discrepancy"
+        ],
+        "review_reasons": [
+          "Discrepância relevante entre extensão observada e estimativa robusta por percentis (P2–P98): máx Δ = 12.0 mm (9.3%). Possível influência de outliers residuais ou cobertura incompleta nas extremidades; dimensões observadas mantidas por segurança."
+        ],
+        "informational_warnings": [],
+        "boundary_truncation": {
+          "touches_image_border": false,
+          "touches_roi_border": false,
+          "edges_touched": []
+        },
+        "incomplete_coverage_indicators": [],
+        "known_dimensions_cm": [
+          16.0,
+          12.0,
+          8.0
+        ],
+        "known_bounding_volume_cm3": 1536.0,
+        "known_bounding_volume_liters": 1.536,
+        "points_used": 29486,
+        "warnings": [
+          "Discrepância relevante entre extensão observada e estimativa robusta por percentis (P2–P98): máx Δ = 12.0 mm (9.3%). Possível influência de outliers residuais ou cobertura incompleta nas extremidades; dimensões observadas mantidas por segurança.",
+          "Compatibilidade do fundo confirmada por metadados de sessão e retificação; igualdade de chaves não comprova que as câmeras permaneceram fisicamente fixas."
+        ],
+        "blocking_reasons": [],
+        "compute_time_ms": 10.282,
+        "estimated_dimensions_cm": [
+          16.302,
+          12.838,
+          8.287
+        ],
+        "abs_error_mm": [
+          3.024,
+          8.375,
+          2.873
+        ],
+        "rel_error_pct": [
+          1.89,
+          6.98,
+          3.59
+        ],
+        "estimated_bounding_volume_cm3": 1734.4,
+        "estimated_bounding_volume_liters": 1.7344,
+        "orientation_deg": 20.46,
+        "orientation_deg_mod90": 20.46,
+        "is_nearly_square": false,
+        "coherence_ok": true,
+        "recommendation_id": null,
+        "recommendation_context": "requires_review_suppressed",
+        "robust_comparison": {
+          "lower_percentile": 2.0,
+          "upper_percentile": 98.0,
+          "observed_dimensions_cm": [
+            16.302,
+            12.838,
+            8.287
+          ],
+          "robust_dimensions_cm": [
+            15.632,
+            11.639,
+            8.133
+          ],
+          "abs_diff_mm": [
+            6.703,
+            11.987,
+            1.543
+          ],
+          "rel_diff_pct": [
+            4.11,
+            9.34,
+            1.86
+          ],
+          "max_abs_diff_mm": 11.987,
+          "max_rel_diff_pct": 9.34,
+          "has_significant_discrepancy": true,
+          "note": "Estimativa por percentis exibida apenas para diagnóstico de sensibilidade a outliers; a dimensão oficial preservada é a extensão observada da nuvem filtrada."
+        }
+      }
+    },
+    "S5_irregular_object": {
+      "scenario": "S5_irregular_L_object",
+      "synthetic": true,
+      "status": "measured",
+      "success": true,
+      "quality_status": "estimated_requires_review",
+      "automatic_recommendation_allowed": false,
+      "requires_operator_review": true,
+      "review_codes": [
+        "significant_percentile_discrepancy"
+      ],
+      "review_reasons": [
+        "Discrepância relevante entre extensão observada e estimativa robusta por percentis (P2–P98): máx Δ = 12.9 mm (10.8%). Possível influência de outliers residuais ou cobertura incompleta nas extremidades; dimensões observadas mantidas por segurança."
+      ],
+      "informational_warnings": [],
+      "boundary_truncation": {
+        "touches_image_border": false,
+        "touches_roi_border": false,
+        "edges_touched": []
+      },
+      "incomplete_coverage_indicators": [],
+      "known_dimensions_cm": [
+        18.0,
+        12.0,
+        9.0
+      ],
+      "known_bounding_volume_cm3": 1944.0,
+      "known_bounding_volume_liters": 1.944,
+      "points_used": 30782,
+      "warnings": [
+        "Discrepância relevante entre extensão observada e estimativa robusta por percentis (P2–P98): máx Δ = 12.9 mm (10.8%). Possível influência de outliers residuais ou cobertura incompleta nas extremidades; dimensões observadas mantidas por segurança.",
+        "Compatibilidade do fundo confirmada por metadados de sessão e retificação; igualdade de chaves não comprova que as câmeras permaneceram fisicamente fixas."
+      ],
+      "blocking_reasons": [],
+      "compute_time_ms": 9.186,
+      "estimated_dimensions_cm": [
+        17.999,
+        11.998,
+        9.0
+      ],
+      "abs_error_mm": [
+        0.008,
+        0.018,
+        0.0
+      ],
+      "rel_error_pct": [
+        0.0,
+        0.02,
+        0.0
+      ],
+      "estimated_bounding_volume_cm3": 1943.62,
+      "estimated_bounding_volume_liters": 1.9436,
+      "orientation_deg": 22.0,
+      "orientation_deg_mod90": 22.0,
+      "is_nearly_square": false,
+      "coherence_ok": true,
+      "recommendation_id": null,
+      "recommendation_context": "requires_review_suppressed",
+      "true_physical_volume_cm3": 1224.0,
+      "true_physical_volume_liters": 1.224,
+      "note": "Volume estimado refere-se ao volume delimitador da OBB (1.944 L), nao ao volume fisico real do L (1.224 L)."
+    },
+    "S6_partial_occlusion": {
+      "synthetic": true,
+      "S6a_lateral_cut_35mm": {
+        "scenario": "S6a_lateral_cut_35mm",
+        "synthetic": true,
+        "known_synthetic_errors": {
+          "known_dimensions_cm": [
+            16.0,
+            12.0,
+            8.0
+          ],
+          "estimated_dimensions_cm": [
+            12.499,
+            11.997,
+            8.0
+          ],
+          "abs_error_mm": [
+            35.012,
+            0.028,
+            0.0
+          ],
+          "rel_error_pct": [
+            21.88,
+            0.02,
+            0.0
+          ]
+        },
+        "blind_detectable_indicators": {
+          "quality_status": "estimated_no_critical_alerts",
+          "automatic_recommendation_allowed": true,
+          "requires_operator_review": false,
+          "review_codes": [],
+          "review_reasons": [],
+          "informational_warnings": [],
+          "incomplete_coverage_indicators": [],
+          "boundary_truncation": {
+            "touches_image_border": false,
+            "touches_roi_border": false,
+            "edges_touched": []
+          },
+          "base_gap_mm": 2.01,
+          "warnings": [
+            "Compatibilidade do fundo confirmada por metadados de sessão e retificação; igualdade de chaves não comprova que as câmeras permaneceram fisicamente fixas."
+          ],
+          "recommendation_id": "caixa_m",
+          "recommendation_context": "demonstracao_sintetica"
+        },
+        "detectability_limitation_note": "Oclusao interna limpa sem borda esparca nem contato com limite da imagem: nao detectavel sem ground truth (parece uma caixa menor integra de 12.5x12.0x8.0 cm)."
+      },
+      "S6b_base_occluded_30mm": {
+        "scenario": "S6b_base_occluded_30mm",
+        "synthetic": true,
+        "known_synthetic_errors": {
+          "known_dimensions_cm": [
+            16.0,
+            12.0,
+            8.0
+          ],
+          "estimated_dimensions_cm": [
+            15.997,
+            12.0,
+            8.0
+          ],
+          "abs_error_mm": [
+            0.032,
+            0.002,
+            0.0
+          ],
+          "rel_error_pct": [
+            0.02,
+            0.0,
+            0.0
+          ]
+        },
+        "blind_detectable_indicators": {
+          "quality_status": "estimated_no_critical_alerts",
+          "automatic_recommendation_allowed": true,
+          "requires_operator_review": false,
+          "review_codes": [],
+          "review_reasons": [],
+          "informational_warnings": [
+            "Nenhuma observação próxima ao plano de apoio (altura mínima observada = 30.0 mm): base parcialmente ocluída; altura preservada a partir do plano (h = 0)."
+          ],
+          "incomplete_coverage_indicators": [
+            "lacuna_na_base_junto_ao_plano"
+          ],
+          "boundary_truncation": {
+            "touches_image_border": false,
+            "touches_roi_border": false,
+            "edges_touched": []
+          },
+          "base_gap_mm": 30.0,
+          "warnings": [
+            "Nenhuma observação próxima ao plano de apoio (altura mínima observada = 30.0 mm): base parcialmente ocluída; altura preservada a partir do plano (h = 0).",
+            "Compatibilidade do fundo confirmada por metadados de sessão e retificação; igualdade de chaves não comprova que as câmeras permaneceram fisicamente fixas."
+          ],
+          "recommendation_id": "caixa_m",
+          "recommendation_context": "demonstracao_sintetica"
+        },
+        "detectability_limitation_note": "Detecta lacuna_na_base_junto_ao_plano (30 mm) como aviso informativo; nao bloqueia nem exige revisao porque o plano valido ancora h=0 e preserva a altura de 8.0 cm."
+      },
+      "S6c_top_occluded_above_55mm": {
+        "scenario": "S6c_top_occluded_above_55mm",
+        "synthetic": true,
+        "known_synthetic_errors": {
+          "known_dimensions_cm": [
+            16.0,
+            12.0,
+            8.0
+          ],
+          "estimated_dimensions_cm": [
+            19.995,
+            9.595,
+            5.5
+          ],
+          "abs_error_mm": [
+            39.947,
+            24.046,
+            25.003
+          ],
+          "rel_error_pct": [
+            24.97,
+            20.04,
+            31.25
+          ]
+        },
+        "blind_detectable_indicators": {
+          "quality_status": "estimated_no_critical_alerts",
+          "automatic_recommendation_allowed": true,
+          "requires_operator_review": false,
+          "review_codes": [],
+          "review_reasons": [],
+          "informational_warnings": [],
+          "incomplete_coverage_indicators": [],
+          "boundary_truncation": {
+            "touches_image_border": false,
+            "touches_roi_border": false,
+            "edges_touched": []
+          },
+          "base_gap_mm": 2.01,
+          "warnings": [
+            "Compatibilidade do fundo confirmada por metadados de sessão e retificação; igualdade de chaves não comprova que as câmeras permaneceram fisicamente fixas."
+          ],
+          "recommendation_id": "caixa_p",
+          "recommendation_context": "demonstracao_sintetica"
+        },
+        "detectability_limitation_note": "Oclusao limpa de topo sem ground truth: o algoritmo observa parede vertical bem amostrada ate 5.5 cm sem sinal de anomalia cega; documenta-se como limitacao inerente a visao monocular/estereo sem referencia."
+      },
+      "S6d_border_truncation": {
+        "scenario": "S6d_border_truncation",
+        "synthetic": true,
+        "known_synthetic_errors": {
+          "known_dimensions_cm": [
+            16.0,
+            12.0,
+            8.0
+          ],
+          "estimated_dimensions_cm": [
+            11.998,
+            11.174,
+            8.0
+          ],
+          "abs_error_mm": [
+            40.022,
+            8.255,
+            0.0
+          ],
+          "rel_error_pct": [
+            25.01,
+            6.88,
+            0.0
+          ]
+        },
+        "blind_detectable_indicators": {
+          "quality_status": "estimated_requires_review",
+          "automatic_recommendation_allowed": false,
+          "requires_operator_review": true,
+          "review_codes": [
+            "possible_boundary_truncation",
+            "significant_percentile_discrepancy"
+          ],
+          "review_reasons": [
+            "Objeto toca os limites da imagem/ROI (imagem_direita): possível truncamento espacial com subestimação.",
+            "Discrepância relevante entre extensão observada e estimativa robusta por percentis (P2–P98): máx Δ = 22.7 mm (20.3%). Possível influência de outliers residuais ou cobertura incompleta nas extremidades; dimensões observadas mantidas por segurança."
+          ],
+          "informational_warnings": [],
+          "incomplete_coverage_indicators": [
+            "possivel_truncamento_borda_ou_roi"
+          ],
+          "boundary_truncation": {
+            "touches_image_border": true,
+            "touches_roi_border": false,
+            "edges_touched": [
+              "imagem_direita"
+            ]
+          },
+          "warnings": [
+            "Objeto toca os limites da imagem/ROI (imagem_direita): possível truncamento espacial com subestimação.",
+            "Discrepância relevante entre extensão observada e estimativa robusta por percentis (P2–P98): máx Δ = 22.7 mm (20.3%). Possível influência de outliers residuais ou cobertura incompleta nas extremidades; dimensões observadas mantidas por segurança.",
+            "Compatibilidade do fundo confirmada por metadados de sessão e retificação; igualdade de chaves não comprova que as câmeras permaneceram fisicamente fixas."
+          ],
+          "recommendation_id": null,
+          "recommendation_context": "requires_review_suppressed"
+        },
+        "detectability_limitation_note": "Detectado automaticamente via contato da mascara visual com a borda da imagem."
+      }
+    },
+    "S7_degenerate_and_blocked": {
+      "synthetic": true,
+      "S7a_empty_cloud": {
+        "success": false,
+        "status": "blocked_by_eligibility",
+        "bounding_box_is_none": true,
+        "recommendation_is_none": true,
+        "blocking_codes": [
+          "no_valid_support_plane",
+          "empty_visual_mask",
+          "empty_or_insufficient_cloud"
+        ],
+        "blocking_reasons": [
+          "Ausência de plano de apoio válido: Estimação de plano desativada pelo usuário.",
+          "Máscara visual do objeto está vazia (0 px).",
+          "Nuvem 3D final do objeto está vazia (0 pontos)."
+        ]
+      },
+      "S7b_collinear_points": {
+        "success": false,
+        "status": "degenerate_geometry",
+        "bounding_box_is_none": true,
+        "recommendation_is_none": true,
+        "blocking_codes": [
+          "degenerate_base_extent"
+        ],
+        "blocking_reasons": [
+          "Extensão da base da OBB é degenerada (L=178.89 mm, W=0.00 mm < mínimo 2.00 mm)."
+        ]
+      },
+      "S7c_missing_plane": {
+        "success": false,
+        "status": "blocked_by_eligibility",
+        "bounding_box_is_none": true,
+        "recommendation_is_none": true,
+        "blocking_codes": [
+          "no_valid_support_plane"
+        ],
+        "blocking_reasons": [
+          "Ausência de plano de apoio válido: Estimação de plano desativada pelo usuário."
+        ]
+      },
+      "S7d_ambiguous_segmentation": {
+        "success": false,
+        "status": "blocked_by_eligibility",
+        "bounding_box_is_none": true,
+        "recommendation_is_none": true,
+        "blocking_codes": [
+          "no_valid_support_plane",
+          "ambiguous_segmentation"
+        ],
+        "blocking_reasons": [
+          "Ausência de plano de apoio válido: Estimação de plano desativada pelo usuário.",
+          "Segmentação ambígua não resolvida (múltiplas componentes competitivas detectadas)."
+        ]
+      },
+      "S7e_ineligible_low_coverage_unconfirmed_plane": {
+        "success": false,
+        "status": "blocked_by_eligibility",
+        "bounding_box_is_none": true,
+        "recommendation_is_none": true,
+        "blocking_codes": [
+          "unconfirmed_diagnostic_plane",
+          "critically_low_depth_coverage"
+        ],
+        "blocking_reasons": [
+          "Plano estimado não foi confirmado como superfície física da mesa da montagem (uso apenas diagnóstico).",
+          "Cobertura de profundidade criticamente baixa no objeto (8.8% < 20.0%)."
+        ]
+      }
+    },
+    "S8_packaging_integration": {
+      "synthetic": true,
+      "S8a_fits_caixa_p": {
+        "case": "fits_caixa_p",
+        "input_m": [
+          0.18,
+          0.12,
+          0.05
+        ],
+        "estimated_cm": [
+          18.0,
+          12.0,
+          5.0
+        ],
+        "quality_status": "estimated_no_critical_alerts",
+        "has_compatible": true,
+        "recommended_id": "caixa_p",
+        "recommended_price_brl": 7.4,
+        "required_dimensions_cm": [
+          19.0,
+          13.0,
+          6.0
+        ],
+        "orientation_description": "C interno acomoda 19.0cm (folga: 4.2cm), L interno acomoda 13.0cm (folga: 2.2cm), A interno acomoda 6.0cm (folga: 1.2cm)",
+        "recommendation_context": "demonstracao_sintetica"
+      },
+      "S8b_requires_rotation_caixa_m": {
+        "case": "requires_rotation_caixa_m",
+        "input_m": [
+          0.11,
+          0.1,
+          0.25
+        ],
+        "estimated_cm": [
+          11.0,
+          10.0,
+          25.0
+        ],
+        "quality_status": "estimated_no_critical_alerts",
+        "has_compatible": true,
+        "recommended_id": "caixa_m",
+        "recommended_price_brl": 8.3,
+        "required_dimensions_cm": [
+          12.0,
+          11.0,
+          26.0
+        ],
+        "orientation_description": "C interno acomoda 26.0cm (folga: 3.2cm), L interno acomoda 12.0cm (folga: 9.2cm), A interno acomoda 11.0cm (folga: 1.2cm)",
+        "recommendation_context": "demonstracao_sintetica"
+      },
+      "S8c_single_margin_boundary_caixa_p": {
+        "case": "single_margin_boundary_caixa_p",
+        "input_m": [
+          0.22,
+          0.14,
+          0.06
+        ],
+        "estimated_cm": [
+          22.0,
+          14.0,
+          6.0
+        ],
+        "quality_status": "estimated_no_critical_alerts",
+        "has_compatible": true,
+        "recommended_id": "caixa_p",
+        "recommended_price_brl": 7.4,
+        "required_dimensions_cm": [
+          23.0,
+          15.0,
+          7.0
+        ],
+        "orientation_description": "C interno acomoda 23.0cm (folga: 0.2cm), L interno acomoda 15.0cm (folga: 0.2cm), A interno acomoda 7.0cm (folga: 0.2cm)",
+        "recommendation_context": "demonstracao_sintetica"
+      },
+      "S8d_incompatible_all": {
+        "case": "incompatible_all",
+        "input_m": [
+          0.55,
+          0.42,
+          0.35
+        ],
+        "estimated_cm": [
+          55.0,
+          42.0,
+          35.0
+        ],
+        "quality_status": "estimated_no_critical_alerts",
+        "has_compatible": false,
+        "recommended_id": null,
+        "recommended_price_brl": null,
+        "required_dimensions_cm": [
+          56.0,
+          43.0,
+          36.0
+        ],
+        "orientation_description": null,
+        "recommendation_context": "demonstracao_sintetica"
+      }
+    },
+    "S9_geometric_projection": {
+      "synthetic": true,
+      "calibration_used": "data/calibration/stereo_calibration.npz",
+      "roundtrip_rect_vs_orig_max_error_px": 3e-06,
+      "error_if_R1T_omitted_px": 172.26,
+      "straight_vs_polyline_comparison": {
+        "exp_b_peripheral_box_24_samples": {
+          "max_chord_deviation_px": 1.6359,
+          "mean_chord_deviation_px": 0.362
+        },
+        "synthetic_strong_distortion_k1_neg035_24_samples": {
+          "max_chord_deviation_px": 2.2952,
+          "mean_chord_deviation_px": 0.5384
+        },
+        "zero_distortion_D0_24_samples": {
+          "max_chord_deviation_px": 0.0,
+          "mean_chord_deviation_px": 0.0
+        }
+      },
+      "invalid_vertices_test_rect": {
+        "valid_vertices": 5,
+        "in_frame_vertices": 4,
+        "drawn_edges": 5,
+        "clipped_edges": 2,
+        "invalid_edges": 7
+      },
+      "invalid_vertices_test_orig": {
+        "valid_vertices": 6,
+        "in_frame_vertices": 4,
+        "drawn_edges": 5,
+        "clipped_edges": 2,
+        "invalid_edges": 6,
+        "edge_samples": 24
+      },
+      "input_image_immutable": true,
+      "real_pair_projection_diagnostic": {
+        "executed": true,
+        "pair_id": "calib_20261128_202719_572",
+        "note": "Diagnostico geometrico de projecao (OBB virtual sobre plano do tabuleiro Exp B). Nao e medicao fisica.",
+        "rect_drawn_edges": 12,
+        "orig_drawn_edges": 12,
+        "orig_edge_samples": 24
+      }
+    }
+  }
+}

@@ -1,0 +1,336 @@
+{
+  "issue": 7,
+  "total_checks": 22,
+  "passed_checks": 22,
+  "failed_checks": 0,
+  "all_passed": true,
+  "checks": [
+    {
+      "id": 1,
+      "name": "Inicialização das três páginas e app.py",
+      "status": "PASS",
+      "details": {
+        "app.py": {
+          "rerun1_exceptions": [],
+          "rerun2_exceptions": []
+        },
+        "pages/medir_objeto.py": {
+          "rerun1_exceptions": [],
+          "rerun2_exceptions": []
+        },
+        "pages/calibracao.py": {
+          "rerun1_exceptions": [],
+          "rerun2_exceptions": []
+        },
+        "pages/catalogo.py": {
+          "rerun1_exceptions": [],
+          "rerun2_exceptions": []
+        }
+      }
+    },
+    {
+      "id": 2,
+      "name": "Navegação e estabilidade em reruns",
+      "status": "PASS",
+      "details": {
+        "exceptions": []
+      }
+    },
+    {
+      "id": 3,
+      "name": "Carregamento da calibração provisória (Experimento B)",
+      "status": "PASS",
+      "details": {
+        "calibration_file": "data/calibration/stereo_calibration.npz",
+        "classification": "provisoria",
+        "baseline_cm": 21.884,
+        "stereo_rms_px": 1.4842,
+        "image_size": [
+          1280,
+          720
+        ]
+      }
+    },
+    {
+      "id": 4,
+      "name": "Carregamento de pares offline",
+      "status": "PASS",
+      "details": {
+        "captures_count": 9,
+        "calibration_pairs_count": 26,
+        "sample_pair_id": "calib_20261128_202719_572",
+        "sample_resolution": [
+          1280,
+          720
+        ]
+      }
+    },
+    {
+      "id": 5,
+      "name": "Preparação da sessão e regras diferenciadas de invalidação",
+      "status": "PASS",
+      "details": {
+        "initial_plane_compatible": true,
+        "bg_invalidation_preserved_plane": true,
+        "rig_moved_rotated_setup_preserved_calib": true,
+        "relative_geom_marked_recalibration": true
+      }
+    },
+    {
+      "id": 6,
+      "name": "Bloqueio por incompatibilidade geométrica conhecida",
+      "status": "PASS",
+      "details": {
+        "eligible": false,
+        "quality_status": "blocked",
+        "blocking_codes": [
+          "no_valid_support_plane",
+          "empty_visual_mask",
+          "empty_or_insufficient_cloud",
+          "known_geometric_incompatibility"
+        ]
+      }
+    },
+    {
+      "id": 7,
+      "name": "Medição sintética válida (ESTIMATED_NO_CRITICAL_ALERTS)",
+      "status": "PASS",
+      "details": {
+        "is_synthetic": true,
+        "quality_status": "estimated_no_critical_alerts",
+        "dimensions_cm": [
+          18.0,
+          12.0,
+          8.0
+        ],
+        "recommended_pkg": "Caixa de Encomenda Média (M)"
+      }
+    },
+    {
+      "id": 8,
+      "name": "Medição sintética bloqueada (BLOCKED)",
+      "status": "PASS",
+      "details": {
+        "is_synthetic": true,
+        "quality_status": "blocked",
+        "blocking_reasons": [
+          "Ausência de plano de apoio válido: Estimação de plano desativada pelo usuário."
+        ]
+      }
+    },
+    {
+      "id": 9,
+      "name": "Medição sintética que requer revisão (ESTIMATED_REQUIRES_REVIEW)",
+      "status": "PASS",
+      "details": {
+        "is_synthetic": true,
+        "quality_status": "estimated_requires_review",
+        "review_codes": [
+          "insufficient_depth_coverage"
+        ],
+        "auto_recommendation_suppressed": true
+      }
+    },
+    {
+      "id": 10,
+      "name": "Confirmação explícita do operador sem contornar bloqueios",
+      "status": "PASS",
+      "details": {
+        "released_after_operator_review": true,
+        "dimensional_accuracy_validated": false,
+        "blocked_bypass_rejected": true,
+        "confirmed_package": "Caixa de Encomenda Média (M)"
+      }
+    },
+    {
+      "id": 11,
+      "name": "Nova captura sem reaproveitamento de resultados antigos",
+      "status": "PASS",
+      "details": {
+        "mean_pixel_diff_between_old_result_and_new_capture_frame": 67.78
+      }
+    },
+    {
+      "id": 12,
+      "name": "Demonstração manual independente das câmeras",
+      "status": "PASS",
+      "details": {
+        "exceptions": []
+      }
+    },
+    {
+      "id": 13,
+      "name": "Exportação JSON e ZIP",
+      "status": "PASS",
+      "details": {
+        "measurement_id": "synth_20261129_144753_c54c63",
+        "zip_path": "data/diagnostics/issue7/sample_export/synth_20261129_144753_c54c63.zip",
+        "zip_size_bytes": 2499165,
+        "included_files": [
+          "original_left.png",
+          "original_right.png",
+          "annotated_left_original.png",
+          "annotated_left_rectified.png",
+          "rectified_left.png",
+          "rectified_right.png",
+          "depth_visualization.png",
+          "segmentation_mask.png",
+          "segmentation_overlay.png",
+          "plane_projection_2d.png",
+          "measurement_result.json"
+        ],
+        "no_heavy_arrays_in_zip": true
+      }
+    },
+    {
+      "id": 14,
+      "name": "Gravação com frames offline e sintéticos",
+      "status": "PASS",
+      "details": {
+        "filepath": "data/recordings/packmeasure_rec_20261129_144754_985.mp4",
+        "format_label": "MP4 (MPEG-4 / mp4v)",
+        "codec_fourcc": "mp4v",
+        "used_fallback": false,
+        "frames_written": 25,
+        "disclaimer": "Este vídeo é uma composição visual gerada pela aplicação PackMeasure com as imagens das câmeras e os resultados associados (sem áudio). Não é uma gravação integral da tela."
+      }
+    },
+    {
+      "id": 15,
+      "name": "Reprodução do vídeo gerado (resolução, FPS, duração e frames)",
+      "status": "PASS",
+      "details": {
+        "width": 1280,
+        "height": 540,
+        "fps": 5.0,
+        "readable_frames": 25,
+        "duration_s": 5.0,
+        "file_size_bytes": 278586
+      }
+    },
+    {
+      "id": 16,
+      "name": "Encerramento adequado, prevenção de arquivo vazio e desconexão segura",
+      "status": "PASS",
+      "details": {
+        "disconnect_artifact_valid": true,
+        "empty_recording_prevented": true,
+        "unique_paths_preserved": true
+      }
+    },
+    {
+      "id": 17,
+      "name": "Ausência de emojis decorativos na interface",
+      "status": "PASS",
+      "details": {
+        "emoji_lines_per_file": {
+          "app.py": 0,
+          "pages/medir_objeto.py": 0,
+          "pages/calibracao.py": 0,
+          "pages/catalogo.py": 0,
+          "src/ui_components.py": 0,
+          "src/session.py": 0,
+          "src/recording.py": 0,
+          "src/export.py": 0
+        }
+      }
+    },
+    {
+      "id": 18,
+      "name": "Gravação integrada com atualização periódica e continuidade temporal",
+      "status": "PASS",
+      "details": {
+        "exceptions": [],
+        "same_instance_across_reruns": true,
+        "writer_released": true,
+        "readable_frames": 17,
+        "video_duration_s": 3.4,
+        "wall_duration_s": 3.273,
+        "ui_shows_dual_durations": true,
+        "processing_frames_written": 4
+      }
+    },
+    {
+      "id": 19,
+      "name": "Consistência dos indicadores das etapas e estados semânticos",
+      "status": "PASS",
+      "details": {
+        "stage2_pending_tone": "warning",
+        "stage3_pending_tone": "warning",
+        "btn_diagnostic_mode": true,
+        "plane_states": [
+          "pendente",
+          "compativel",
+          "incompativel",
+          "invalidada"
+        ],
+        "calib_quality_prov": {
+          "tone": "warning",
+          "color": "#F59E0B",
+          "level": "Requer atenção",
+          "ribbon_subtitle": "RMS 1,484 px (atenção)"
+        }
+      }
+    },
+    {
+      "id": 20,
+      "name": "Distinção de pares na calibração, tabuleiro visível e acabamento sem referências internas",
+      "status": "PASS",
+      "details": {
+        "available_pairs": 26,
+        "active_calib_pairs": 24,
+        "has_chessboard_grid": true,
+        "has_distinct_counts": true,
+        "uncheck_persisted": true,
+        "issue_hits_ui": {
+          "pages/medir_objeto.py": [],
+          "pages/calibracao.py": [],
+          "pages/catalogo.py": []
+        }
+      }
+    },
+    {
+      "id": 21,
+      "name": "Restauração não destrutiva da seleção da calibração ativa",
+      "status": "PASS",
+      "details": {
+        "restored_count": 24,
+        "expected_calib_pairs": 24,
+        "disk_pairs_preserved": 26
+      }
+    },
+    {
+      "id": 22,
+      "name": "Preservação dos bloqueios geométricos, exportação e confirmação do operador",
+      "status": "PASS",
+      "details": {
+        "diagnostic_without_plane_blocked": true,
+        "operator_bypass_rejected": true,
+        "blocked_export_ok": true
+      }
+    }
+  ],
+  "video_demo": {
+    "filepath": "data/recordings/packmeasure_rec_20261129_144754_985.mp4",
+    "filename": "packmeasure_rec_20261129_144754_985.mp4",
+    "format_label": "MP4 (MPEG-4 / mp4v)",
+    "codec_fourcc": "mp4v",
+    "resolution": [
+      1280,
+      540
+    ],
+    "fps": 5.0,
+    "frames_written": 25,
+    "verified_readable_frames": 25,
+    "duration_s": 5.0,
+    "file_size_bytes": 278586,
+    "disclaimer": "Este vídeo é uma composição visual gerada pela aplicação PackMeasure com as imagens das câmeras e os resultados associados (sem áudio). Não é uma gravação integral da tela."
+  },
+  "generated_images": [
+    "frame_01_preview_offline.png",
+    "frame_02_measured_synthetic.png",
+    "frame_03_requires_review_synthetic.png",
+    "frame_04_operator_confirmed_synthetic.png",
+    "frame_05_blocked_synthetic.png"
+  ]
+}
