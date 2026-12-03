@@ -1,0 +1,399 @@
+{
+  "pair_id": "capture_20261128_195349_950",
+  "title": "Tabuleiro xadrez 9×6 (sessão antiga 19h53)",
+  "captured_at": "2026-11-28 19:53:49",
+  "object_type": "Tabuleiro de calibração 9×6 (25 mm) usado como controle negativo",
+  "calibration_used": "data/calibration/experiment_B.npz",
+  "compatibility_status": "known_incompatible",
+  "compatible_with_calibration_B": false,
+  "physical_validation_valid": false,
+  "incompatibility_reason": "Captura da sessão anterior (19h47–19h53) geometricamente incompatível com a calibração B (20h27–20h36): deslocamento de fundo ~81 px e erro epipolar de 41,5 px no tabuleiro antigo.",
+  "notes": "Permite medir diretamente o erro epipolar (41,46 px pré-retificação; 27,73 px pós-retificação) e o erro de profundidade SGBM (87,7 mm) causados pelo deslocamento físico das câmeras.",
+  "privacy_review": {
+    "inspected": true,
+    "approved": true,
+    "notes": "Sem pessoas, mãos, rostos, áudio ou caminhos locais."
+  },
+  "rectification_exp_B": {
+    "alpha": 1.0,
+    "zero_disparity": true,
+    "focal_length_px": 636.659,
+    "baseline_m": 0.21884,
+    "valid_area_left_pct": 46.36,
+    "valid_area_right_pct": 50.71,
+    "valid_overlap_mask_pct": 29.33
+  },
+  "sgbm_disparity_stats_conservative_mask": {
+    "total_pixels": 921600,
+    "valid_pixels": 56850,
+    "valid_pct_total": 6.17,
+    "reference_pixels": 345914,
+    "valid_pct_reference": 16.43,
+    "min_px": 80.0,
+    "p05_px": 128.375,
+    "p25_px": 184.0,
+    "median_px": 246.1875,
+    "mean_px": 273.9207,
+    "p75_px": 351.4375,
+    "p95_px": 485.8125,
+    "max_px": 559.0,
+    "std_px": 113.1045
+  },
+  "depth_stats_m_conservative_mask": {
+    "total_pixels": 921600,
+    "valid_pixels": 56850,
+    "valid_pct_total": 6.17,
+    "reference_pixels": 345914,
+    "valid_pct_reference": 16.43,
+    "min_m": 0.2492,
+    "p05_m": 0.2868,
+    "p25_m": 0.3964,
+    "median_m": 0.5659,
+    "mean_m": 0.6084,
+    "p75_m": 0.7572,
+    "p95_m": 1.0853,
+    "max_m": 1.7416,
+    "std_m": 0.2758,
+    "euclidean_median_m": null,
+    "euclidean_mean_m": null
+  },
+  "existing_issue3_report": {
+    "lrc_consistent_ratio_pct": 79.51,
+    "board_roi": {
+      "roi_name": "Polígono do tabuleiro (cantos internos)",
+      "board_z_gt_min_m": 0.3857667622317437,
+      "board_z_gt_max_m": 0.5383809785573286,
+      "board_z_gt_median_m": 0.46041237015428915,
+      "disp_stats": {
+        "total_pixels": 921600,
+        "valid_pixels": 7847,
+        "valid_pct_total": 0.8514539930555556,
+        "reference_pixels": 44321,
+        "valid_pct_reference": 17.70492543038289,
+        "min_px": 80.0,
+        "p05_px": 106.4375,
+        "p25_px": 137.0,
+        "median_px": 192.875,
+        "mean_px": 196.29058837890625,
+        "p75_px": 243.25,
+        "p95_px": 321.0625,
+        "max_px": 372.25,
+        "std_px": 64.52996826171875
+      },
+      "depth_stats": {
+        "total_pixels": 921600,
+        "valid_pixels": 7847,
+        "valid_pct_total": 0.8514539930555556,
+        "reference_pixels": 44321,
+        "valid_pct_reference": 17.70492543038289,
+        "min_m": 0.3742760121822357,
+        "p05_m": 0.43394744396209717,
+        "p25_m": 0.5727615356445312,
+        "median_m": 0.7223551273345947,
+        "mean_m": 0.7968915700912476,
+        "p75_m": 1.0169652700424194,
+        "p95_m": 1.3089771270751953,
+        "max_m": 1.7415530681610107,
+        "std_m": 0.2853768467903137,
+        "euclidean_median_m": 0.7471970915794373,
+        "euclidean_mean_m": 0.8170371055603027
+      },
+      "corners_matched": 13,
+      "corners_total": 54,
+      "corner_abs_disp_err_median_px": 52.19451605469675,
+      "corner_abs_z_err_median_m": 0.0877237228445048
+    },
+    "custom_roi": null
+  },
+  "pipeline_primary_background_subtraction_with_audit": {
+    "variant": "background_subtraction + ransac + known_incompatibility",
+    "segmentation": {
+      "strategy": "background_subtraction",
+      "visual_area_px": 62156,
+      "visual_area_pct_valid": 14.55,
+      "depth_valid_pixels_in_object": 9666,
+      "depth_coverage_pct": 15.55,
+      "is_ambiguous": false,
+      "num_components": 6,
+      "selected_labels": [
+        2
+      ],
+      "background_compatibility_status": "unknown_physical_compatibility",
+      "warnings": [
+        "Captura de fundo sem metadados completos de sessão física (compatibilidade física desconhecida). Igualdade de chaves de retificação não prova câmeras imóveis."
+      ]
+    },
+    "point_cloud": {
+      "scene_points": 56850,
+      "initial_points": 9666,
+      "final_points": 9476,
+      "retained_pct": 98.03,
+      "removed_by_step": {
+        "finite_and_bounds": 0,
+        "below_plane_rejection": 0,
+        "plane_point_removal": 0,
+        "statistical_outlier_removal": 55,
+        "small_cluster_removal": 135
+      }
+    },
+    "support_plane": {
+      "success": false,
+      "method": "ransac",
+      "quality_status": "unavailable",
+      "points_used": 0,
+      "inlier_ratio": null,
+      "rmse_mm": null,
+      "failure_reason": "Proporção de inliers insuficiente (14.2% < 15.0%).",
+      "warnings": [
+        "Tentativa 1: plano candidato rejeitado por posicionar 100.0% do objeto abaixo do plano (provável face superior/frontal do objeto).",
+        "Captura de fundo sem metadados completos de sessão física (compatibilidade física desconhecida). Igualdade de chaves de retificação não prova câmeras imóveis."
+      ]
+    },
+    "eligibility": {
+      "eligible": false,
+      "status": "blocked",
+      "blocking_codes": [
+        "no_valid_support_plane",
+        "critically_low_depth_coverage",
+        "known_geometric_incompatibility"
+      ],
+      "blocking_reasons": [
+        "Ausência de plano de apoio válido: Proporção de inliers insuficiente (14.2% < 15.0%).",
+        "Cobertura de profundidade criticamente baixa no objeto (15.6% < 20.0%).",
+        "Captura da sessão anterior (19h47–19h53) geometricamente incompatível com a calibração B (20h27–20h36): deslocamento de fundo ~81 px e erro epipolar de 41,5 px no tabuleiro antigo."
+      ],
+      "advisory_warnings": [
+        "Captura de fundo sem metadados completos de sessão física (compatibilidade física desconhecida). Igualdade de chaves de retificação não prova câmeras imóveis.",
+        "Tentativa 1: plano candidato rejeitado por posicionar 100.0% do objeto abaixo do plano (provável face superior/frontal do objeto).",
+        "Plano de apoio indisponível (ransac): Proporção de inliers insuficiente (14.2% < 15.0%).. Filtragem executada sem referência planar.",
+        "Cobertura de profundidade crítica no objeto (15.6% < 20.0%): reconstrução muito esparsa.",
+        "Fundo offline sem metadados completos de sessão (compatibilidade física desconhecida)."
+      ]
+    },
+    "measurement": {
+      "success": false,
+      "status": "blocked_by_eligibility",
+      "quality_status": "blocked",
+      "bounding_box_available": false,
+      "bounding_box_dimensions_cm": null,
+      "recommendation_available": false,
+      "blocking_codes": [
+        "no_valid_support_plane",
+        "critically_low_depth_coverage",
+        "known_geometric_incompatibility"
+      ],
+      "blocking_reasons": [
+        "Ausência de plano de apoio válido: Proporção de inliers insuficiente (14.2% < 15.0%).",
+        "Cobertura de profundidade criticamente baixa no objeto (15.6% < 20.0%).",
+        "Captura da sessão anterior (19h47–19h53) geometricamente incompatível com a calibração B (20h27–20h36): deslocamento de fundo ~81 px e erro epipolar de 41,5 px no tabuleiro antigo."
+      ],
+      "warnings": [
+        "Captura de fundo sem metadados completos de sessão física (compatibilidade física desconhecida). Igualdade de chaves de retificação não prova câmeras imóveis.",
+        "Tentativa 1: plano candidato rejeitado por posicionar 100.0% do objeto abaixo do plano (provável face superior/frontal do objeto).",
+        "Plano de apoio indisponível (ransac): Proporção de inliers insuficiente (14.2% < 15.0%).. Filtragem executada sem referência planar.",
+        "Cobertura de profundidade crítica no objeto (15.6% < 20.0%): reconstrução muito esparsa.",
+        "Fundo offline sem metadados completos de sessão (compatibilidade física desconhecida)."
+      ]
+    }
+  },
+  "pipeline_secondary_background_subtraction_natural": {
+    "variant": "background_subtraction + ransac (sem flag externa)",
+    "segmentation": {
+      "strategy": "background_subtraction",
+      "visual_area_px": 62156,
+      "visual_area_pct_valid": 14.55,
+      "depth_valid_pixels_in_object": 9666,
+      "depth_coverage_pct": 15.55,
+      "is_ambiguous": false,
+      "num_components": 6,
+      "selected_labels": [
+        2
+      ],
+      "background_compatibility_status": "unknown_physical_compatibility",
+      "warnings": [
+        "Captura de fundo sem metadados completos de sessão física (compatibilidade física desconhecida). Igualdade de chaves de retificação não prova câmeras imóveis."
+      ]
+    },
+    "point_cloud": {
+      "scene_points": 56850,
+      "initial_points": 9666,
+      "final_points": 9476,
+      "retained_pct": 98.03,
+      "removed_by_step": {
+        "finite_and_bounds": 0,
+        "below_plane_rejection": 0,
+        "plane_point_removal": 0,
+        "statistical_outlier_removal": 55,
+        "small_cluster_removal": 135
+      }
+    },
+    "support_plane": {
+      "success": false,
+      "method": "ransac",
+      "quality_status": "unavailable",
+      "points_used": 0,
+      "inlier_ratio": null,
+      "rmse_mm": null,
+      "failure_reason": "Proporção de inliers insuficiente (14.2% < 15.0%).",
+      "warnings": [
+        "Tentativa 1: plano candidato rejeitado por posicionar 100.0% do objeto abaixo do plano (provável face superior/frontal do objeto).",
+        "Captura de fundo sem metadados completos de sessão física (compatibilidade física desconhecida). Igualdade de chaves de retificação não prova câmeras imóveis."
+      ]
+    },
+    "eligibility": {
+      "eligible": false,
+      "status": "blocked",
+      "blocking_codes": [
+        "no_valid_support_plane",
+        "critically_low_depth_coverage"
+      ],
+      "blocking_reasons": [
+        "Ausência de plano de apoio válido: Proporção de inliers insuficiente (14.2% < 15.0%).",
+        "Cobertura de profundidade criticamente baixa no objeto (15.6% < 20.0%)."
+      ],
+      "advisory_warnings": [
+        "Captura de fundo sem metadados completos de sessão física (compatibilidade física desconhecida). Igualdade de chaves de retificação não prova câmeras imóveis.",
+        "Tentativa 1: plano candidato rejeitado por posicionar 100.0% do objeto abaixo do plano (provável face superior/frontal do objeto).",
+        "Plano de apoio indisponível (ransac): Proporção de inliers insuficiente (14.2% < 15.0%).. Filtragem executada sem referência planar.",
+        "Cobertura de profundidade crítica no objeto (15.6% < 20.0%): reconstrução muito esparsa.",
+        "Fundo offline sem metadados completos de sessão (compatibilidade física desconhecida)."
+      ]
+    },
+    "measurement": {
+      "success": false,
+      "status": "blocked_by_eligibility",
+      "quality_status": "blocked",
+      "bounding_box_available": false,
+      "bounding_box_dimensions_cm": null,
+      "recommendation_available": false,
+      "blocking_codes": [
+        "no_valid_support_plane",
+        "critically_low_depth_coverage"
+      ],
+      "blocking_reasons": [
+        "Ausência de plano de apoio válido: Proporção de inliers insuficiente (14.2% < 15.0%).",
+        "Cobertura de profundidade criticamente baixa no objeto (15.6% < 20.0%)."
+      ],
+      "warnings": [
+        "Captura de fundo sem metadados completos de sessão física (compatibilidade física desconhecida). Igualdade de chaves de retificação não prova câmeras imóveis.",
+        "Tentativa 1: plano candidato rejeitado por posicionar 100.0% do objeto abaixo do plano (provável face superior/frontal do objeto).",
+        "Plano de apoio indisponível (ransac): Proporção de inliers insuficiente (14.2% < 15.0%).. Filtragem executada sem referência planar.",
+        "Cobertura de profundidade crítica no objeto (15.6% < 20.0%): reconstrução muito esparsa.",
+        "Fundo offline sem metadados completos de sessão (compatibilidade física desconhecida)."
+      ]
+    }
+  },
+  "pipeline_secondary_color_intensity": {
+    "variant": "color_intensity + ransac + known_incompatibility",
+    "segmentation": {
+      "strategy": "color_intensity",
+      "visual_area_px": 345993,
+      "visual_area_pct_valid": 80.98,
+      "depth_valid_pixels_in_object": 54816,
+      "depth_coverage_pct": 15.84,
+      "is_ambiguous": false,
+      "num_components": 2,
+      "selected_labels": [
+        2
+      ],
+      "background_compatibility_status": null,
+      "warnings": [
+        "A componente selecionada toca a borda da região válida retificada; verifique se parte do objeto está recortada ou se há artefato de iluminação."
+      ]
+    },
+    "point_cloud": {
+      "scene_points": 56850,
+      "initial_points": 54816,
+      "final_points": 43904,
+      "retained_pct": 80.09,
+      "removed_by_step": {
+        "finite_and_bounds": 0,
+        "below_plane_rejection": 0,
+        "plane_point_removal": 0,
+        "statistical_outlier_removal": 175,
+        "small_cluster_removal": 10737
+      }
+    },
+    "support_plane": {
+      "success": false,
+      "method": "ransac",
+      "quality_status": "unavailable",
+      "points_used": 0,
+      "inlier_ratio": null,
+      "rmse_mm": null,
+      "failure_reason": "Pontos degenerados/colineares para ajuste planar (dispersão no 2º eixo=12.82 mm < 30.00 mm).",
+      "warnings": []
+    },
+    "eligibility": {
+      "eligible": false,
+      "status": "blocked",
+      "blocking_codes": [
+        "no_valid_support_plane",
+        "critically_low_depth_coverage",
+        "known_geometric_incompatibility"
+      ],
+      "blocking_reasons": [
+        "Ausência de plano de apoio válido: Pontos degenerados/colineares para ajuste planar (dispersão no 2º eixo=12.82 mm < 30.00 mm).",
+        "Cobertura de profundidade criticamente baixa no objeto (15.8% < 20.0%).",
+        "Captura da sessão anterior (19h47–19h53) geometricamente incompatível com a calibração B (20h27–20h36): deslocamento de fundo ~81 px e erro epipolar de 41,5 px no tabuleiro antigo."
+      ],
+      "advisory_warnings": [
+        "A componente selecionada toca a borda da região válida retificada; verifique se parte do objeto está recortada ou se há artefato de iluminação.",
+        "Plano de apoio indisponível (ransac): Pontos degenerados/colineares para ajuste planar (dispersão no 2º eixo=12.82 mm < 30.00 mm).. Filtragem executada sem referência planar.",
+        "Cobertura de profundidade crítica no objeto (15.8% < 20.0%): reconstrução muito esparsa."
+      ]
+    },
+    "measurement": {
+      "success": false,
+      "status": "blocked_by_eligibility",
+      "quality_status": "blocked",
+      "bounding_box_available": false,
+      "bounding_box_dimensions_cm": null,
+      "recommendation_available": false,
+      "blocking_codes": [
+        "no_valid_support_plane",
+        "critically_low_depth_coverage",
+        "known_geometric_incompatibility"
+      ],
+      "blocking_reasons": [
+        "Ausência de plano de apoio válido: Pontos degenerados/colineares para ajuste planar (dispersão no 2º eixo=12.82 mm < 30.00 mm).",
+        "Cobertura de profundidade criticamente baixa no objeto (15.8% < 20.0%).",
+        "Captura da sessão anterior (19h47–19h53) geometricamente incompatível com a calibração B (20h27–20h36): deslocamento de fundo ~81 px e erro epipolar de 41,5 px no tabuleiro antigo."
+      ],
+      "warnings": [
+        "A componente selecionada toca a borda da região válida retificada; verifique se parte do objeto está recortada ou se há artefato de iluminação.",
+        "Plano de apoio indisponível (ransac): Pontos degenerados/colineares para ajuste planar (dispersão no 2º eixo=12.82 mm < 30.00 mm).. Filtragem executada sem referência planar.",
+        "Cobertura de profundidade crítica no objeto (15.8% < 20.0%): reconstrução muito esparsa."
+      ]
+    }
+  },
+  "plotly_3d_subsampled": false,
+  "extra_diagnostics": {
+    "chessboard_plane_attempt": {
+      "success": false,
+      "quality_status": "unavailable",
+      "failure_reason": "Erro epipolar excessivo nos cantos do tabuleiro (mediana |yL-yR|=27.73 px > 5.00 px). A captura pode ser incompatível com a calibração ativa.",
+      "epipolar_audit_issue3": {
+        "mean": 41.46143044365777,
+        "median": 41.59464645385742,
+        "p95": 45.87360763549805,
+        "max": 46.32843017578125
+      }
+    }
+  },
+  "artifacts": {
+    "original_left": "original_left.png",
+    "original_right": "original_right.png",
+    "rectified_epipolar_existing": "rectified_epipolar_existing.png",
+    "rectified_before_after": "rectified_before_after.png",
+    "disparity_existing": "disparity_existing.png",
+    "depth_existing": "depth_existing.png",
+    "segmentation_mask": "segmentation_mask.png",
+    "segmentation_overlay": "segmentation_overlay.png",
+    "visual_vs_depth": "visual_vs_depth.png",
+    "cloud_xz_projection": "cloud_xz_projection.png",
+    "point_cloud_3d": "point_cloud_3d.html",
+    "bounding_box": null,
+    "bounding_box_omitted_reason": "Bloqueio por incompatibilidade geométrica, ausência de plano válido e cobertura crítica de profundidade (< 20%)."
+  }
+}

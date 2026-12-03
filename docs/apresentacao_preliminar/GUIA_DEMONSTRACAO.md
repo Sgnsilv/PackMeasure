@@ -1,6 +1,6 @@
 # Guia Operacional da Demonstração — Apresentação Preliminar
 
-Roteiro prático para a apresentação de acompanhamento (03/12), projetado para execução local em qualquer computador (Linux ou Windows) a partir do pacote da branch `review-quinta`, **sem câmeras conectadas**. A aplicação Streamlit, as imagens `.png` e o vídeo `.mp4` operam 100% offline; os 5 arquivos `.html` avulsos das nuvens 3D utilizam Plotly via CDN (`https://cdn.plot.ly/plotly-4.1.1.min.js`) e requerem acesso à internet.
+Roteiro prático para a apresentação de acompanhamento (03/12), projetado para execução local em qualquer computador (Linux ou Windows) a partir do pacote da branch `review-quinta`, **sem câmeras conectadas**. A aplicação Streamlit, as imagens `.png` e os vídeos `.mp4`/`.webm` operam 100% offline; os 10 arquivos `.html` avulsos das nuvens 3D (5 em `05_`–`06_` e 5 em `09_experimentos_reais/`) utilizam Plotly via CDN (`https://cdn.plot.ly/plotly-4.1.1.min.js`) e requerem acesso à internet.
 
 ---
 
@@ -87,13 +87,22 @@ Manter abertos em abas do navegador / visualizador de imagens na ordem dos tópi
    - [06_bounding_box/synthetic_S1_cloud_obb.html](06_bounding_box/synthetic_S1_cloud_obb.html) (requer internet via CDN `cdn.plot.ly`; alternativa offline: [synthetic_S1_obb_proj.png](06_bounding_box/synthetic_S1_obb_proj.png))
    - [06_bounding_box/synthetic_S3_tilted_proj.png](06_bounding_box/synthetic_S3_tilted_proj.png) (plano inclinado vs AABB)
    - [06_bounding_box/real_diag_S9_calib_20261128_202719_572_orig.png](06_bounding_box/real_diag_S9_calib_20261128_202719_572_orig.png) (OBB virtual projetada no original)
+7. **Experimentos Reais por Objeto e Bloqueios de Segurança (`09_experimentos_reais/`):**
+   - Visão geral consolidada: [09_experimentos_reais/README.md](09_experimentos_reais/README.md)
+   - Comparação direta da retificação (antes/depois) entre captura incompatível e sessão calibrada: [04_tabuleiro_incompativel/rectified_before_after.png](09_experimentos_reais/04_tabuleiro_incompativel/rectified_before_after.png) (`27,73 px`) vs [05_tabuleiro_sessao_calibracao/rectified_before_after.png](09_experimentos_reais/05_tabuleiro_sessao_calibracao/rectified_before_after.png) (`0,336 px`)
+   - Comportamento real bloqueado por objeto (sem maquiagem):
+     - Caixa de filtros (`12,5%` cobertura Z): [visual vs Z](09_experimentos_reais/01_caixa_filtros/visual_vs_depth.png) e [projeção XZ](09_experimentos_reais/01_caixa_filtros/cloud_xz_projection.png)
+     - Controle Xbox (`17,6%` cobertura Z): [overlay](09_experimentos_reais/02_controle_xbox/segmentation_overlay.png) e [visual vs Z](09_experimentos_reais/02_controle_xbox/visual_vs_depth.png)
+     - Frasco de perfume transparente (`12,0%` cobertura Z): [overlay](09_experimentos_reais/03_frasco_perfume/segmentation_overlay.png) e [visual vs Z](09_experimentos_reais/03_frasco_perfume/visual_vs_depth.png)
+   - Gravação completa de calibração ao vivo (`2 min 49 s`, coleta de `15/20` pares, detecções `findChessboardCornersSB` e bloqueios de validação): [calibracao_ao_vivo_coleta_pares.webm](09_experimentos_reais/06_gravacao_sessao_real/calibracao_ao_vivo_coleta_pares.webm)
+   - Gravação completa da sessão real (`76,0 s`, controle Xbox `194700` e transição para `MEDICAO BLOQUEADA`): [packmeasure_rec_20261129_150259_087.mp4](09_experimentos_reais/06_gravacao_sessao_real/packmeasure_rec_20261129_150259_087.mp4)
 
 ---
 
 ## 4. Plano de Contingência (Caso Alguma Etapa Ao Vivo Falhe)
 
 1. **Se o Streamlit não iniciar ou travar durante a apresentação:**
-   - Exibir o vídeo demonstrativo [08_interface/packmeasure_demo_composicao_visual.mp4](08_interface/packmeasure_demo_composicao_visual.mp4) (`5,0 s`, 25 frames).
+   - Exibir o vídeo demonstrativo [08_interface/packmeasure_demo_composicao_visual.mp4](08_interface/packmeasure_demo_composicao_visual.mp4) (`5,0 s`, 25 frames), a gravação real de calibração ao vivo [09_experimentos_reais/06_gravacao_sessao_real/calibracao_ao_vivo_coleta_pares.webm](09_experimentos_reais/06_gravacao_sessao_real/calibracao_ao_vivo_coleta_pares.webm) (`2 min 49 s`) e/ou a gravação completa da sessão offline [09_experimentos_reais/06_gravacao_sessao_real/packmeasure_rec_20261129_150259_087.mp4](09_experimentos_reais/06_gravacao_sessao_real/packmeasure_rec_20261129_150259_087.mp4) (`76,0 s`, 380 frames).
    - Apresentar sequencialmente as 5 composições estáticas em [08_interface/](08_interface/README.md) (`frame_01_preview_offline.png` até `frame_05_blocked_synthetic.png`), que cobrem pré-visualização offline, medição válida, alerta com supressão, confirmação do operador e bloqueio rígido.
 2. **Se a recomendação manual na UI não responder:**
    - Executar no terminal:
@@ -102,4 +111,4 @@ Manter abertos em abas do navegador / visualizador de imagens na ordem dos tópi
      ```
      (ou com dimensões específicas: `python scripts/diagnose_packaging.py -l 11 -w 10 -H 25`).
 3. **Se o carregamento de um par offline falhar ao vivo ou não houver acesso à internet:**
-   - Utilizar diretamente as imagens estáticas `.png` pré-geradas em `03_retificacao/`, `04_disparidade_profundidade/`, `05_segmentacao_reconstrucao/` e `06_bounding_box/` já indexadas no [INDICE.md](INDICE.md) (sem depender do CDN usado pelos `.html`).
+   - Utilizar diretamente as imagens estáticas `.png` pré-geradas em `03_retificacao/`, `04_disparidade_profundidade/`, `05_segmentacao_reconstrucao/`, `06_bounding_box/` e `09_experimentos_reais/` já indexadas no [INDICE.md](INDICE.md) (sem depender do CDN usado pelos `.html`).

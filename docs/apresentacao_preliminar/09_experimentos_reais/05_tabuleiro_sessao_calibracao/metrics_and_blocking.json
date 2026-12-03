@@ -1,0 +1,167 @@
+{
+  "pair_id": "calib_20261128_202719_572",
+  "title": "Tabuleiro xadrez 9×6 — Sessão de Calibração B (Controle Compatível)",
+  "captured_at": "2026-11-28 20:27:19",
+  "object_type": "Tabuleiro plano 9×6 (24 mm no rig de calibração; cena sem objeto elevado)",
+  "calibration_used": "data/calibration/experiment_B.npz",
+  "compatibility_status": "compatible_session_calibration_B",
+  "compatible_with_calibration_B": true,
+  "physical_validation_valid": false,
+  "notes": "Par pertencente à mesma sessão física da calibração B. Serve como referência compatível de retificação epipolar, profundidade SGBM, plano de apoio por tabuleiro e projeção diagnóstica S9. Como não há objeto elevado sobre o tabuleiro, restam apenas 215 pontos residuais após remoção do plano.",
+  "privacy_review": {
+    "inspected": true,
+    "approved": true,
+    "notes": "Tabuleiro apoiado sobre a folha branca; sem pessoas ou mãos na cena (pares com mãos como 203533 não foram incluídos)."
+  },
+  "sgbm_disparity_stats_conservative_mask": {
+    "total_pixels": 921600,
+    "valid_pixels": 89099,
+    "valid_pct_total": 9.67,
+    "reference_pixels": 345914,
+    "valid_pct_reference": 25.76,
+    "min_px": 80.0,
+    "p05_px": 142.8125,
+    "p25_px": 242.6875,
+    "median_px": 281.0,
+    "mean_px": 278.3163,
+    "p75_px": 327.25,
+    "p95_px": 407.3125,
+    "max_px": 559.0,
+    "std_px": 79.0503
+  },
+  "depth_stats_m_conservative_mask": {
+    "total_pixels": 921600,
+    "valid_pixels": 89099,
+    "valid_pct_total": 9.67,
+    "reference_pixels": 345914,
+    "valid_pct_reference": 25.76,
+    "min_m": 0.2492,
+    "p05_m": 0.3421,
+    "p25_m": 0.4257,
+    "median_m": 0.4958,
+    "mean_m": 0.5552,
+    "p75_m": 0.5741,
+    "p95_m": 0.9756,
+    "max_m": 1.7416,
+    "std_m": 0.2121,
+    "euclidean_median_m": null,
+    "euclidean_mean_m": null
+  },
+  "issue3_review_metrics": {
+    "pair_id": "calib_20261128_202719_572",
+    "calibration": "experiment_B",
+    "before_valid_L_pct": 46.45258246527778,
+    "after_valid_L_pct": 46.35850694444444,
+    "before_searchable_pct": 39.45703125,
+    "after_searchable_pct": 37.53407118055556,
+    "before_z_valid_total_pct": 8.613606770833334,
+    "after_z_valid_total_pct": 9.667860243055555,
+    "before_z_valid_searchable_pct": 21.83034683034683,
+    "after_z_valid_searchable_pct": 25.75755823701845,
+    "before_board_z_med_m": 0.6644375324249268,
+    "after_board_z_med_m": 0.4534556567668915,
+    "before_corner_err_z_mm": 0.7381666122558139,
+    "after_corner_err_z_mm": 0.7807935501549235
+  },
+  "issue4_existing_metrics": {
+    "pair_id": "calib_20261128_202719_572",
+    "dataset_type": "real_calibration_session_experiment_B",
+    "note": "Par da sessao de calibracao (Exp B). Nao representa mesa definitiva nem validacao fisica.",
+    "chessboard_plane": {
+      "points_used": 54,
+      "normal": [
+        0.15267,
+        -0.80125,
+        -0.57853
+      ],
+      "d_m": 0.29059,
+      "rmse_mm": 0.547,
+      "mae_mm": 0.436,
+      "max_residual_mm": 1.161,
+      "epipolar_median_abs_dy_px": 0.336,
+      "corner_spacing_rmse_mm": 0.196,
+      "thickness_5mm_shift_measured_mm": 5.0
+    },
+    "persistence_checks": {
+      "diagnostic_ref_rejected_as_physical": true,
+      "compatible_with_exp_B": true,
+      "compatibility_status": "confirmed_by_metadata",
+      "physical_immobility_verified": false,
+      "rejected_wrong_setup_id": true,
+      "rejected_with_exp_D": true,
+      "rejected_after_invalidation": true
+    },
+    "roi_cloud_metrics": {
+      "scene_points": 86153,
+      "roi_visual_area_px": 55945,
+      "roi_valid_depth_px": 20492,
+      "roi_depth_coverage_pct": 36.63,
+      "roi_cloud_points": 20492,
+      "traceability_2d_3d_exact": true,
+      "filter_steps": [
+        {
+          "step": "finite_and_bounds",
+          "in": 20492,
+          "out": 20492,
+          "removed": 0
+        },
+        {
+          "step": "below_plane_rejection",
+          "in": 20492,
+          "out": 12108,
+          "removed": 8384
+        },
+        {
+          "step": "plane_point_removal",
+          "in": 12108,
+          "out": 219,
+          "removed": 11889
+        },
+        {
+          "step": "statistical_outlier_removal",
+          "in": 219,
+          "out": 215,
+          "removed": 4
+        },
+        {
+          "step": "small_cluster_removal",
+          "in": 215,
+          "out": 215,
+          "removed": 0
+        }
+      ]
+    },
+    "dense_ransac_vs_triangulated_board": {
+      "ransac_success": true,
+      "ransac_inliers": 12787,
+      "ransac_rmse_mm": 2.175,
+      "normal_angle_error_deg": 1.004,
+      "centroid_distance_mm": 1.064,
+      "offset_diff_mm": 6.603
+    }
+  },
+  "issue5_S9_virtual_projection": {
+    "executed": true,
+    "pair_id": "calib_20261128_202719_572",
+    "note": "Diagnostico geometrico de projecao (OBB virtual sobre plano do tabuleiro Exp B). Nao e medicao fisica.",
+    "rect_drawn_edges": 12,
+    "orig_drawn_edges": 12,
+    "orig_edge_samples": 24
+  },
+  "artifacts": {
+    "original_left": "original_left.png",
+    "original_right": "original_right.png",
+    "rectified_epipolar_existing": "rectified_epipolar_existing.png",
+    "rectified_before_after": "rectified_before_after.png",
+    "disparity_existing": "disparity_existing.png",
+    "depth_existing": "depth_existing.png",
+    "segmentation_overlay_existing": "segmentation_overlay_existing.png",
+    "visual_vs_depth_existing": "visual_vs_depth_existing.png",
+    "cloud_xz_projection_existing": "cloud_xz_projection_existing.png",
+    "point_cloud_3d_existing": "point_cloud_3d_existing.html",
+    "bbox_virtual_diag_orig_existing": "bbox_virtual_diag_orig_existing.png",
+    "bbox_virtual_diag_rect_existing": "bbox_virtual_diag_rect_existing.png",
+    "physical_object_bounding_box": null,
+    "physical_object_bounding_box_note": "Cena contém apenas o tabuleiro apoiado na mesa (sem objeto elevado); OBB exibida em bbox_virtual_diag_* é exclusivamente uma caixa virtual sintética (16×12×8 cm) para validação matemática da projeção 3D->2D (S9)."
+  }
+}

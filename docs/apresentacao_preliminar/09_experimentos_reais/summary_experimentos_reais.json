@@ -1,0 +1,156 @@
+{
+  "scope": "Complemento de evidências reais na branch review-quinta (sem alteração de código, sem Issue #8).",
+  "calibration_used": "data/calibration/experiment_B.npz",
+  "calibration_status": "provisional",
+  "workspace_real_captures_inventory": [
+    "data/captures/capture_20261128_194700_866_{left,right}.png (Controle Xbox sem controle RGB, sessão anterior)",
+    "data/captures/capture_20261128_194720_127_{left,right}.png (Mesa preta vazia, sessão anterior)",
+    "data/captures/capture_20261128_194802_297_{left,right}.png (Fundo branco + controle RGB, sessão anterior)",
+    "data/captures/capture_20261128_194807_920_{left,right}.png (Controle Xbox + controle RGB, sessão anterior)",
+    "data/captures/capture_20261128_195053_261_{left,right}.png (Caixa de filtros de café, sessão anterior)",
+    "data/captures/capture_20261128_195119_911_{left,right}.png (Frasco de perfume de vidro, sessão anterior)",
+    "data/captures/capture_20261128_195349_950_{left,right}.png (Tabuleiro antigo 9x6, sessão anterior)",
+    "data/captures/capture_20261128_205007_579_{left,right}.png (Verificação escalímetro - omitida por privacidade/mãos)",
+    "data/captures/capture_20261128_205009_660_{left,right}.png (Verificação escalímetro - omitida por privacidade/mãos)",
+    "data/calibration/pairs/ (26 pares reais da sessão 20h27-20h36; referência principal calib_20261128_202719_572)"
+  ],
+  "full_recording": {
+    "filename": "packmeasure_rec_20261129_150259_087.mp4",
+    "path": "06_gravacao_sessao_real/packmeasure_rec_20261129_150259_087.mp4",
+    "resolution": "1280x540",
+    "fps": 5.0,
+    "frames": 380,
+    "duration_s": 76.0,
+    "size_bytes": 2424723,
+    "audio": false
+  },
+  "live_calibration_recording": {
+    "filename": "calibracao_ao_vivo_coleta_pares.webm",
+    "path": "06_gravacao_sessao_real/calibracao_ao_vivo_coleta_pares.webm",
+    "format": "webm (VP9)",
+    "resolution": "1920x1080",
+    "fps": 60.0,
+    "duration_s": 169.16,
+    "size_bytes": 6103927,
+    "audio": false,
+    "pairs_collected_in_video": 15,
+    "target_pairs": 20
+  },
+  "unavailable_evidences": [
+    "Fotografias externas da montagem física do rig (smartphone + webcam) não existem no workspace.",
+    "Capturas reais de objetos fisicamente compatíveis com a Calibração B (todos os objetos em data/captures/ foram adquiridos antes do reposicionamento das câmeras).",
+    "Bounding boxes 3D válidas sobre objetos reais (corretamente bloqueadas pelo pipeline por incompatibilidade geométrica, ausência de plano ou cobertura crítica).",
+    "Validação dimensional física com paquímetro/trena (escopo exclusivo da Issue #8)."
+  ],
+  "privacy_audit": {
+    "status": "approved",
+    "omitted_pairs": [
+      "capture_20261128_205007_579 (dedos segurando escalímetro)",
+      "capture_20261128_205009_660 (dedos segurando escalímetro)",
+      "calib_20261128_203533_412 (mão com pulseira segurando tabuleiro)"
+    ],
+    "checks": [
+      "Inspeção visual de todas as capturas publicadas, dos quadros de 00:00 a 01:15 do vídeo completo MP4 e dos 02:49 do vídeo WebM de calibração ao vivo.",
+      "Ausência de rostos, pessoas, áudio, documentos pessoais e caminhos locais nos artefatos (vídeo de calibração ao vivo exibe apenas mãos movendo o tabuleiro e favoritos genéricos, incluído a pedido do usuário)."
+    ]
+  },
+  "objects": [
+    {
+      "folder": "01_caixa_filtros",
+      "pair_id": "capture_20261128_195053_261",
+      "title": "Caixa de filtros de café (FILTRO 101)",
+      "compatible_with_calibration_B": false,
+      "compatibility_status": "known_incompatible",
+      "disparity_valid_total_pct": 5.66,
+      "disparity_valid_searchable_pct": 15.08,
+      "visual_area_px": 57639,
+      "object_depth_coverage_pct": 12.5,
+      "cloud_initial_pts": 7207,
+      "cloud_final_pts": 6489,
+      "plane_success": false,
+      "blocking_codes": [
+        "no_valid_support_plane",
+        "critically_low_depth_coverage",
+        "known_geometric_incompatibility"
+      ],
+      "bounding_box_available": false
+    },
+    {
+      "folder": "02_controle_xbox",
+      "pair_id": "capture_20261128_194807_920",
+      "title": "Controle Xbox preto",
+      "compatible_with_calibration_B": false,
+      "compatibility_status": "known_incompatible",
+      "disparity_valid_total_pct": 7.16,
+      "disparity_valid_searchable_pct": 19.06,
+      "visual_area_px": 39051,
+      "object_depth_coverage_pct": 17.55,
+      "cloud_initial_pts": 6855,
+      "cloud_final_pts": 6255,
+      "plane_success": false,
+      "blocking_codes": [
+        "no_valid_support_plane",
+        "critically_low_depth_coverage",
+        "known_geometric_incompatibility"
+      ],
+      "bounding_box_available": false
+    },
+    {
+      "folder": "03_frasco_perfume",
+      "pair_id": "capture_20261128_195119_911",
+      "title": "Frasco de perfume de vidro (LA RIVE 315)",
+      "compatible_with_calibration_B": false,
+      "compatibility_status": "known_incompatible",
+      "disparity_valid_total_pct": 6.2,
+      "disparity_valid_searchable_pct": 16.53,
+      "visual_area_px": 15795,
+      "object_depth_coverage_pct": 11.95,
+      "cloud_initial_pts": 1888,
+      "cloud_final_pts": 1841,
+      "plane_success": false,
+      "blocking_codes": [
+        "no_valid_support_plane",
+        "critically_low_depth_coverage",
+        "known_geometric_incompatibility"
+      ],
+      "bounding_box_available": false
+    },
+    {
+      "folder": "04_tabuleiro_incompativel",
+      "pair_id": "capture_20261128_195349_950",
+      "title": "Tabuleiro xadrez 9×6 (sessão antiga 19h53)",
+      "compatible_with_calibration_B": false,
+      "compatibility_status": "known_incompatible",
+      "disparity_valid_total_pct": 6.17,
+      "disparity_valid_searchable_pct": 16.43,
+      "visual_area_px": 62156,
+      "object_depth_coverage_pct": 15.55,
+      "cloud_initial_pts": 9666,
+      "cloud_final_pts": 9476,
+      "plane_success": false,
+      "blocking_codes": [
+        "no_valid_support_plane",
+        "critically_low_depth_coverage",
+        "known_geometric_incompatibility"
+      ],
+      "bounding_box_available": false
+    },
+    {
+      "folder": "05_tabuleiro_sessao_calibracao",
+      "pair_id": "calib_20261128_202719_572",
+      "title": "Tabuleiro xadrez 9×6 — Sessão de Calibração B (Controle Compatível)",
+      "compatible_with_calibration_B": true,
+      "compatibility_status": "compatible_session_calibration_B",
+      "disparity_valid_total_pct": 9.67,
+      "disparity_valid_searchable_pct": 25.76,
+      "visual_area_px": 55945,
+      "object_depth_coverage_pct": 36.63,
+      "cloud_initial_pts": 20492,
+      "cloud_final_pts": 215,
+      "plane_success": true,
+      "blocking_codes": [],
+      "bounding_box_available": false,
+      "virtual_s9_projection_available": true
+    }
+  ]
+}
