@@ -25,7 +25,7 @@ import logging
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import cv2
 import numpy as np
@@ -35,8 +35,15 @@ from src.capture import PackMeasureError, StereoPair
 logger = logging.getLogger(__name__)
 
 # Versões do esquema de persistência
-CALIBRATION_STORAGE_VERSION = "2.0"
+CALIBRATION_STORAGE_VERSION = "3.0"
 LEGACY_STORAGE_VERSION = "1.0"
+INTRINSICS_STORAGE_VERSION = "1.0"
+
+# Origem dos parâmetros intrínsecos na calibração estéreo
+INTRINSICS_SOURCE_INDEPENDENT = "independent"
+INTRINSICS_SOURCE_FROM_STEREO = "from_stereo_pairs"
+VALID_CAMERA_IDS = ("left", "right")
+INTRINSICS_STD_LABELS = ("fx", "fy", "cx", "cy", "k1", "k2", "p1", "p2", "k3")
 
 
 # ============================================================================
@@ -165,6 +172,463 @@ class CameraCalibrationResult:
 
 
 @dataclass
+class IntrinsicsCalibration:
+    """Resultado persistível da calibração intrínseca monocular independente.
+
+    Armazena os parâmetros intrínsecos estimados para uma câmera individual
+    ('left' ou 'right'), métricas de ajuste e de generalização em conjunto
+    holdout (via solvePnP com K/D fixos), cobertura espacial dos cantos e
+    diagnósticos de condicionamento geométrico.
+
+    Attributes:
+        camera_id: Identificador da câmera ('left' ou 'right').
+        device_description: Descrição livre do dispositivo físico/virtual.
+        image_size: Resolução da imagem (largura, altura) em pixels.
+        K: Matriz intrínseca 3x3 (float64).
+        D: Coeficientes de distorção (float64).
+        rms: Erro RMS global de reprojeção no conjunto de ajuste (pixels).
+        per_view_errors: Erro RMS de reprojeção por imagem do conjunto de ajuste.
+        image_ids: Identificadores das imagens usadas no ajuste.
+        holdout_image_ids: Identificadores das imagens reservadas para holdout.
+        holdout_rms: Erro RMS de reprojeção no holdout via solvePnP com K/D fixos,
+            ou None se não houver conjunto holdout.
+        holdout_per_view_errors: Erro RMS de reprojeção por imagem do holdout.
+        chessboard_config: Configuração física do tabuleiro (colunas, linhas,
+            tamanho do quadrado em metros).
+        focus_note: Nota livre sobre o estado do foco na captura.
+        coverage_pct: Percentual (0 a 100) de células da grade com ao menos
+            um canto detectado no conjunto de ajuste.
+        created_at: Data e hora da calibração no formato ISO 8601 com fuso.
+        storage_version: Versão do esquema de persistência intrínseca.
+        coverage_grid: Dimensões (colunas, linhas) da grade de cobertura.
+        coverage_cell_counts: Matriz (linhas, colunas) com contagem de cantos por célula.
+        principal_point_offset_px: Deslocamento (cx - w/2, cy - h/2) em pixels.
+        principal_point_offset_norm_px: Norma euclidiana do deslocamento do ponto principal.
+        fx_fy_ratio: Razão fx / fy das distâncias focais estimadas.
+        std_deviations_intrinsics: Desvios padrão dos parâmetros intrínsecos retornados
+            por cv2.calibrateCameraExtended (quando disponível).
+        discarded_no_detection: IDs de imagens descartadas por falha de detecção ou leitura.
+        discarded_duplicates: Lista de dicionários descrevendo poses quase duplicadas
+            descartadas ('image_id', 'similar_to', 'mean_dist_px').
+        seed: Semente aleatória usada na separação do holdout.
+        holdout_fraction: Fração de holdout solicitada.
+        similarity_threshold_px: Limiar em pixels usado no filtro de duplicatas.
+        source_path: Caminho do arquivo .npz quando carregado ou salvo em disco.
+    """
+
+    camera_id: str
+    device_description: str
+    image_size: Tuple[int, int]
+    K: np.ndarray
+    D: np.ndarray
+    rms: float
+    per_view_errors: List[float]
+    image_ids: List[str]
+    holdout_image_ids: List[str]
+    holdout_rms: Optional[float]
+    holdout_per_view_errors: List[float]
+    chessboard_config: ChessboardConfig
+    focus_note: str = ""
+    coverage_pct: float = 0.0
+    created_at: str = field(
+        default_factory=lambda: datetime.now().astimezone().isoformat()
+    )
+    storage_version: str = INTRINSICS_STORAGE_VERSION
+    coverage_grid: Tuple[int, int] = (8, 6)
+    coverage_cell_counts: Optional[np.ndarray] = None
+    principal_point_offset_px: Tuple[float, float] = (0.0, 0.0)
+    principal_point_offset_norm_px: float = 0.0
+    fx_fy_ratio: float = 1.0
+    std_deviations_intrinsics: Optional[np.ndarray] = None
+    discarded_no_detection: List[str] = field(default_factory=list)
+    discarded_duplicates: List[Dict[str, Any]] = field(default_factory=list)
+    seed: Optional[int] = None
+    holdout_fraction: float = 0.0
+    similarity_threshold_px: float = 20.0
+    source_path: Optional[str] = None
+
+    def get_worst_views(self, top_k: int = 5, split: str = "train") -> List[Dict[str, Any]]:
+        """Retorna as imagens com maior erro RMS de reprojeção ordenadas de forma decrescente."""
+        if split == "holdout":
+            ids = self.holdout_image_ids
+            errs = self.holdout_per_view_errors
+        else:
+            ids = self.image_ids
+            errs = self.per_view_errors
+
+        pairs = [
+            {"image_id": img_id, "rms_px": float(err), "split": split}
+            for img_id, err in zip(ids, errs)
+            if np.isfinite(err)
+        ]
+        pairs.sort(key=lambda item: item["rms_px"], reverse=True)
+        return pairs[: max(0, int(top_k))]
+
+    def get_std_deviations_dict(self) -> Optional[Dict[str, float]]:
+        """Mapeia std_deviations_intrinsics para um dicionário nomeado (fx, fy, cx, cy, k1..k3)."""
+        if self.std_deviations_intrinsics is None:
+            return None
+        flat = np.asarray(self.std_deviations_intrinsics, dtype=np.float64).ravel()
+        out: Dict[str, float] = {}
+        for idx, label in enumerate(INTRINSICS_STD_LABELS):
+            if idx < len(flat) and np.isfinite(flat[idx]):
+                out[label] = float(flat[idx])
+        return out
+
+    def to_diagnostics_dict(self, top_k_worst: int = 5) -> Dict[str, Any]:
+        """Consolida parâmetros, métricas e diagnósticos em dicionário serializável em JSON."""
+        fx = float(self.K[0, 0])
+        fy = float(self.K[1, 1])
+        cx = float(self.K[0, 2])
+        cy = float(self.K[1, 2])
+        return {
+            "camera_id": self.camera_id,
+            "device_description": self.device_description,
+            "focus_note": self.focus_note,
+            "created_at": self.created_at,
+            "storage_version": self.storage_version,
+            "source_path": self.source_path,
+            "image_size": [int(self.image_size[0]), int(self.image_size[1])],
+            "chessboard_config": {
+                "columns": int(self.chessboard_config.columns),
+                "rows": int(self.chessboard_config.rows),
+                "square_size_x_m": float(self.chessboard_config.square_size_x),
+                "square_size_y_m": float(self.chessboard_config.square_size_y),
+            },
+            "intrinsics": {
+                "fx": fx,
+                "fy": fy,
+                "cx": cx,
+                "cy": cy,
+                "fx_fy_ratio": float(self.fx_fy_ratio),
+                "K": self.K.astype(np.float64).tolist(),
+                "D": self.D.astype(np.float64).ravel().tolist(),
+            },
+            "principal_point_diagnostics": {
+                "image_center_px": [self.image_size[0] / 2.0, self.image_size[1] / 2.0],
+                "offset_px": [
+                    float(self.principal_point_offset_px[0]),
+                    float(self.principal_point_offset_px[1]),
+                ],
+                "offset_norm_px": float(self.principal_point_offset_norm_px),
+            },
+            "std_deviations_intrinsics": self.get_std_deviations_dict(),
+            "metrics": {
+                "train_count": len(self.image_ids),
+                "train_rms_px": float(self.rms),
+                "train_mean_view_rms_px": float(np.mean(self.per_view_errors)) if self.per_view_errors else 0.0,
+                "train_max_view_rms_px": float(np.max(self.per_view_errors)) if self.per_view_errors else 0.0,
+                "holdout_count": len(self.holdout_image_ids),
+                "holdout_rms_px": float(self.holdout_rms) if self.holdout_rms is not None else None,
+                "holdout_max_view_rms_px": (
+                    float(np.nanmax(self.holdout_per_view_errors))
+                    if self.holdout_per_view_errors
+                    else None
+                ),
+                "coverage_pct": float(self.coverage_pct),
+                "coverage_grid": [int(self.coverage_grid[0]), int(self.coverage_grid[1])],
+            },
+            "sampling": {
+                "seed": self.seed,
+                "holdout_fraction": float(self.holdout_fraction),
+                "similarity_threshold_px": float(self.similarity_threshold_px),
+                "discarded_no_detection_count": len(self.discarded_no_detection),
+                "discarded_no_detection": list(self.discarded_no_detection),
+                "discarded_duplicates_count": len(self.discarded_duplicates),
+                "discarded_duplicates": list(self.discarded_duplicates),
+            },
+            "train_views": [
+                {"image_id": img_id, "rms_px": float(err)}
+                for img_id, err in zip(self.image_ids, self.per_view_errors)
+            ],
+            "holdout_views": [
+                {"image_id": img_id, "rms_px": float(err)}
+                for img_id, err in zip(self.holdout_image_ids, self.holdout_per_view_errors)
+            ],
+            "worst_train_views": self.get_worst_views(top_k=top_k_worst, split="train"),
+            "worst_holdout_views": self.get_worst_views(top_k=top_k_worst, split="holdout"),
+        }
+
+    def save(self, filepath: Union[str, Path]) -> Path:
+        """Serializa os parâmetros intrínsecos em formato .npz estritamente sem pickle."""
+        dest = Path(filepath)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+
+        if self.camera_id not in VALID_CAMERA_IDS:
+            raise CalibrationPersistenceError(
+                f"camera_id inválido para salvamento: {self.camera_id!r} (esperado 'left' ou 'right')."
+            )
+
+        try:
+            dup_ids = np.array(
+                [str(item.get("image_id", "")) for item in self.discarded_duplicates],
+                dtype=np.str_,
+            )
+            dup_sim = np.array(
+                [str(item.get("similar_to", "")) for item in self.discarded_duplicates],
+                dtype=np.str_,
+            )
+            dup_dist = np.array(
+                [float(item.get("mean_dist_px", np.nan)) for item in self.discarded_duplicates],
+                dtype=np.float64,
+            )
+
+            has_std = self.std_deviations_intrinsics is not None
+            std_arr = (
+                np.asarray(self.std_deviations_intrinsics, dtype=np.float64).ravel()
+                if has_std
+                else np.array([], dtype=np.float64)
+            )
+            has_cov_counts = self.coverage_cell_counts is not None
+            cov_counts_arr = (
+                np.asarray(self.coverage_cell_counts, dtype=np.int32)
+                if has_cov_counts
+                else np.zeros((0, 0), dtype=np.int32)
+            )
+
+            np.savez_compressed(
+                str(dest),
+                artifact_type="intrinsics_calibration",
+                storage_version=str(self.storage_version),
+                camera_id=str(self.camera_id),
+                device_description=str(self.device_description),
+                focus_note=str(self.focus_note),
+                created_at=str(self.created_at),
+                image_size=np.array(self.image_size, dtype=np.int32),
+                chessboard_columns=int(self.chessboard_config.columns),
+                chessboard_rows=int(self.chessboard_config.rows),
+                square_size_x=float(self.chessboard_config.square_size_x),
+                square_size_y=float(self.chessboard_config.square_size_y),
+                K=np.asarray(self.K, dtype=np.float64),
+                D=np.asarray(self.D, dtype=np.float64),
+                rms=float(self.rms),
+                per_view_errors=np.array(self.per_view_errors, dtype=np.float64),
+                image_ids=np.array(self.image_ids, dtype=np.str_),
+                holdout_image_ids=np.array(self.holdout_image_ids, dtype=np.str_),
+                holdout_rms=float(self.holdout_rms) if self.holdout_rms is not None else np.nan,
+                holdout_per_view_errors=np.array(self.holdout_per_view_errors, dtype=np.float64),
+                coverage_pct=float(self.coverage_pct),
+                coverage_grid=np.array(self.coverage_grid, dtype=np.int32),
+                has_coverage_cell_counts=bool(has_cov_counts),
+                coverage_cell_counts=cov_counts_arr,
+                principal_point_offset_px=np.array(self.principal_point_offset_px, dtype=np.float64),
+                principal_point_offset_norm_px=float(self.principal_point_offset_norm_px),
+                fx_fy_ratio=float(self.fx_fy_ratio),
+                has_std_deviations=bool(has_std),
+                std_deviations_intrinsics=std_arr,
+                discarded_no_detection=np.array(self.discarded_no_detection, dtype=np.str_),
+                discarded_duplicate_ids=dup_ids,
+                discarded_duplicate_similar_to=dup_sim,
+                discarded_duplicate_dist_px=dup_dist,
+                has_seed=bool(self.seed is not None),
+                seed=int(self.seed) if self.seed is not None else -1,
+                holdout_fraction=float(self.holdout_fraction),
+                similarity_threshold_px=float(self.similarity_threshold_px),
+            )
+            resolved = dest.resolve()
+            self.source_path = str(resolved)
+            logger.info(
+                "Calibração intrínseca (%s) salva com sucesso em %s (storage_version=%s)",
+                self.camera_id,
+                resolved,
+                self.storage_version,
+            )
+            return resolved
+        except Exception as exc:
+            if isinstance(exc, CalibrationPersistenceError):
+                raise
+            raise CalibrationPersistenceError(
+                f"Falha ao salvar calibração intrínseca em {dest}: {exc}"
+            ) from exc
+
+    @classmethod
+    def load(cls, filepath: Union[str, Path]) -> IntrinsicsCalibration:
+        """Carrega e valida parâmetros intrínsecos salvos em .npz (allow_pickle=False)."""
+        source = Path(filepath)
+        if not source.exists():
+            raise CalibrationPersistenceError(
+                f"Arquivo de calibração intrínseca não encontrado: {source}"
+            )
+
+        try:
+            with np.load(str(source), allow_pickle=False) as raw_data:
+                data = dict(raw_data)
+        except Exception as exc:
+            raise CalibrationPersistenceError(
+                f"Falha ao carregar arquivo de intrínsecos {source} (allow_pickle=False): {exc}"
+            ) from exc
+
+        try:
+            required_keys = [
+                "camera_id",
+                "image_size",
+                "K",
+                "D",
+                "rms",
+                "chessboard_columns",
+                "chessboard_rows",
+                "square_size_x",
+                "square_size_y",
+            ]
+            missing = [k for k in required_keys if k not in data]
+            if missing:
+                raise CalibrationPersistenceError(
+                    f"Arquivo de intrínsecos {source.name} incompleto, chaves faltantes: {missing}"
+                )
+
+            camera_id = str(data["camera_id"])
+            if camera_id not in VALID_CAMERA_IDS:
+                raise CalibrationPersistenceError(
+                    f"camera_id inválido em {source.name}: {camera_id!r} (esperado 'left' ou 'right')."
+                )
+
+            K = data["K"].astype(np.float64)
+            D = data["D"].astype(np.float64)
+            rms = float(data["rms"])
+
+            if not np.all(np.isfinite(K)) or not np.all(np.isfinite(D)) or not np.isfinite(rms):
+                raise CalibrationPersistenceError(
+                    f"Parâmetros K, D ou rms em {source.name} contêm valores não finitos."
+                )
+
+            if K.shape != (3, 3):
+                raise CalibrationPersistenceError(
+                    f"Matriz K em {source.name} possui shape {K.shape}, esperado (3, 3)."
+                )
+            if K[0, 0] <= 0.0 or K[1, 1] <= 0.0:
+                raise CalibrationPersistenceError(
+                    f"Distâncias focais inválidas em {source.name}: fx={K[0, 0]}, fy={K[1, 1]}."
+                )
+
+            img_size_arr = data["image_size"]
+            if len(img_size_arr) != 2 or img_size_arr[0] <= 0 or img_size_arr[1] <= 0:
+                raise CalibrationPersistenceError(
+                    f"Resolução de imagem inválida em {source.name}: {img_size_arr}"
+                )
+            image_size = (int(img_size_arr[0]), int(img_size_arr[1]))
+
+            cols = int(data["chessboard_columns"])
+            rows = int(data["chessboard_rows"])
+            sq_x = float(data["square_size_x"])
+            sq_y = float(data["square_size_y"])
+            if cols < 3 or rows < 3 or sq_x <= 0.0 or sq_y <= 0.0:
+                raise CalibrationPersistenceError(
+                    f"Configuração do tabuleiro inválida em {source.name}: "
+                    f"cols={cols}, rows={rows}, sq_x={sq_x}, sq_y={sq_y}"
+                )
+            cfg = ChessboardConfig(
+                columns=cols,
+                rows=rows,
+                square_size_x=sq_x,
+                square_size_y=sq_y,
+            )
+
+            holdout_rms_raw = float(data.get("holdout_rms", np.nan))
+            holdout_rms = holdout_rms_raw if np.isfinite(holdout_rms_raw) else None
+
+            image_ids = [str(x) for x in data.get("image_ids", np.array([], dtype=np.str_)).tolist()]
+            holdout_image_ids = [
+                str(x) for x in data.get("holdout_image_ids", np.array([], dtype=np.str_)).tolist()
+            ]
+            per_view_errors = [
+                float(x) for x in data.get("per_view_errors", np.array([], dtype=np.float64)).tolist()
+            ]
+            holdout_per_view_errors = [
+                float(x)
+                for x in data.get("holdout_per_view_errors", np.array([], dtype=np.float64)).tolist()
+            ]
+
+            cov_grid_raw = data.get("coverage_grid", np.array([8, 6], dtype=np.int32))
+            coverage_grid = (int(cov_grid_raw[0]), int(cov_grid_raw[1]))
+
+            has_cov_counts = bool(data.get("has_coverage_cell_counts", False))
+            cov_counts = (
+                data["coverage_cell_counts"].astype(np.int32)
+                if has_cov_counts and "coverage_cell_counts" in data and data["coverage_cell_counts"].size > 0
+                else None
+            )
+
+            if "principal_point_offset_px" in data:
+                pp_off = data["principal_point_offset_px"].astype(np.float64).ravel()
+                pp_offset = (float(pp_off[0]), float(pp_off[1]))
+            else:
+                pp_offset = (float(K[0, 2] - image_size[0] / 2.0), float(K[1, 2] - image_size[1] / 2.0))
+
+            pp_norm = float(
+                data.get("principal_point_offset_norm_px", float(np.hypot(pp_offset[0], pp_offset[1])))
+            )
+            fx_fy_ratio = float(data.get("fx_fy_ratio", float(K[0, 0] / K[1, 1])))
+
+            has_std = bool(data.get("has_std_deviations", False))
+            std_dev = (
+                data["std_deviations_intrinsics"].astype(np.float64)
+                if has_std and "std_deviations_intrinsics" in data and data["std_deviations_intrinsics"].size > 0
+                else None
+            )
+
+            discarded_no_det = [
+                str(x)
+                for x in data.get("discarded_no_detection", np.array([], dtype=np.str_)).tolist()
+            ]
+            dup_ids = [
+                str(x)
+                for x in data.get("discarded_duplicate_ids", np.array([], dtype=np.str_)).tolist()
+            ]
+            dup_sim = [
+                str(x)
+                for x in data.get("discarded_duplicate_similar_to", np.array([], dtype=np.str_)).tolist()
+            ]
+            dup_dist = [
+                float(x)
+                for x in data.get("discarded_duplicate_dist_px", np.array([], dtype=np.float64)).tolist()
+            ]
+            discarded_duplicates = [
+                {"image_id": d_id, "similar_to": d_sim, "mean_dist_px": d_dist}
+                for d_id, d_sim, d_dist in zip(dup_ids, dup_sim, dup_dist)
+            ]
+
+            has_seed = bool(data.get("has_seed", False))
+            seed = int(data["seed"]) if has_seed and "seed" in data else None
+
+            return cls(
+                camera_id=camera_id,
+                device_description=str(data.get("device_description", "")),
+                image_size=image_size,
+                K=K,
+                D=D,
+                rms=rms,
+                per_view_errors=per_view_errors,
+                image_ids=image_ids,
+                holdout_image_ids=holdout_image_ids,
+                holdout_rms=holdout_rms,
+                holdout_per_view_errors=holdout_per_view_errors,
+                chessboard_config=cfg,
+                focus_note=str(data.get("focus_note", "")),
+                coverage_pct=float(data.get("coverage_pct", 0.0)),
+                created_at=str(data.get("created_at", "")),
+                storage_version=str(data.get("storage_version", INTRINSICS_STORAGE_VERSION)),
+                coverage_grid=coverage_grid,
+                coverage_cell_counts=cov_counts,
+                principal_point_offset_px=pp_offset,
+                principal_point_offset_norm_px=pp_norm,
+                fx_fy_ratio=fx_fy_ratio,
+                std_deviations_intrinsics=std_dev,
+                discarded_no_detection=discarded_no_det,
+                discarded_duplicates=discarded_duplicates,
+                seed=seed,
+                holdout_fraction=float(data.get("holdout_fraction", 0.0)),
+                similarity_threshold_px=float(data.get("similarity_threshold_px", 20.0)),
+                source_path=str(source.resolve()),
+            )
+        except Exception as exc:
+            if isinstance(exc, CalibrationPersistenceError):
+                raise
+            raise CalibrationPersistenceError(
+                f"Falha ao decodificar arquivo de intrínsecos {source}: {exc}"
+            ) from exc
+
+
+@dataclass
 class StereoCalibrationResult:
     """Resultado completo da calibração intrínseca e extrínseca do par estéreo.
 
@@ -194,6 +658,9 @@ class StereoCalibrationResult:
         initial_right_rms: RMS monocular original da câmera direita antes de reotimizar.
         calibration_date: Data e hora da calibração no formato ISO.
         storage_version: Versão do esquema de armazenamento de dados.
+        intrinsics_source: Origem dos intrínsecos ('independent' ou 'from_stereo_pairs').
+        left_intrinsics_ref: Referência (caminho ou identificador) aos intrínsecos da câmera esquerda.
+        right_intrinsics_ref: Referência (caminho ou identificador) aos intrínsecos da câmera direita.
     """
 
     left_camera: CameraCalibrationResult
@@ -222,6 +689,9 @@ class StereoCalibrationResult:
         default_factory=lambda: datetime.now().astimezone().isoformat()
     )
     storage_version: str = CALIBRATION_STORAGE_VERSION
+    intrinsics_source: str = INTRINSICS_SOURCE_FROM_STEREO
+    left_intrinsics_ref: str = ""
+    right_intrinsics_ref: str = ""
 
     def save(self, filepath: Union[str, Path]) -> Path:
         """Serializa os parâmetros de calibração em formato .npz sem pickle.
@@ -288,6 +758,10 @@ class StereoCalibrationResult:
                 reoptimized_intrinsics=bool(self.reoptimized_intrinsics),
                 initial_left_rms=float(self.initial_left_rms) if self.initial_left_rms is not None else np.nan,
                 initial_right_rms=float(self.initial_right_rms) if self.initial_right_rms is not None else np.nan,
+                # Origem e rastreabilidade dos intrínsecos
+                intrinsics_source=str(self.intrinsics_source),
+                left_intrinsics_ref=str(self.left_intrinsics_ref),
+                right_intrinsics_ref=str(self.right_intrinsics_ref),
             )
             logger.info("Calibração estéreo salva com sucesso em %s (storage_version=%s)", dest, self.storage_version)
             return dest.resolve()
@@ -480,6 +954,11 @@ class StereoCalibrationResult:
             init_l = float(init_l_rms) if np.isfinite(init_l_rms) else None
             init_r = float(init_r_rms) if np.isfinite(init_r_rms) else None
 
+            # Origem dos intrínsecos (compatibilidade retroativa com NPZ v1.0 e v2.0)
+            intrinsics_source = str(data.get("intrinsics_source", INTRINSICS_SOURCE_FROM_STEREO))
+            left_intrinsics_ref = str(data.get("left_intrinsics_ref", ""))
+            right_intrinsics_ref = str(data.get("right_intrinsics_ref", ""))
+
             result = cls(
                 left_camera=left_calib,
                 right_camera=right_calib,
@@ -505,6 +984,9 @@ class StereoCalibrationResult:
                 initial_right_rms=init_r,
                 calibration_date=str(data.get("calibration_date", "")),
                 storage_version=version_str,
+                intrinsics_source=intrinsics_source,
+                left_intrinsics_ref=left_intrinsics_ref,
+                right_intrinsics_ref=right_intrinsics_ref,
             )
 
             return result
@@ -808,21 +1290,46 @@ def detect_stereo_corners(
     )
 
 
+def compute_pose_distance_px(
+    corners_a: np.ndarray,
+    corners_b: np.ndarray,
+    allow_reversed: bool = True,
+) -> float:
+    """Calcula a distância euclidiana média (em pixels) entre duas detecções de cantos.
+
+    Quando `allow_reversed=True`, considera também a ordem invertida (rotação de 180°
+    na varredura do detector monocular) e retorna a menor distância entre as duas.
+    """
+    pts_a = corners_a.reshape(-1, 2).astype(np.float64)
+    pts_b = corners_b.reshape(-1, 2).astype(np.float64)
+    if len(pts_a) != len(pts_b) or len(pts_a) == 0:
+        return float("inf")
+
+    dist_fwd = float(np.mean(np.linalg.norm(pts_a - pts_b, axis=1)))
+    if not allow_reversed:
+        return dist_fwd
+    dist_rev = float(np.mean(np.linalg.norm(pts_a[::-1] - pts_b, axis=1)))
+    return min(dist_fwd, dist_rev)
+
+
 def check_pose_similarity(
     new_corners: np.ndarray,
-    existing_corners_list: List[np.ndarray],
+    existing_corners_list: Sequence[np.ndarray],
     threshold_px: float = 20.0,
+    allow_reversed: bool = True,
 ) -> Optional[int]:
     """Identifica se uma nova pose é excessivamente semelhante a alguma já salva.
 
     Calcula a distância euclidiana média entre os cantos correspondentes. Se a
     distância mínima em relação a algum par existente for inferior a threshold_px,
-    sinaliza a captura para aviso de baixa diversidade.
+    retorna o índice da captura similar mais próxima.
 
     Args:
         new_corners: Cantos da nova captura com shape (N, 1, 2) ou (N, 2).
         existing_corners_list: Lista de cantos de capturas previamente registradas.
         threshold_px: Limiar de proximidade média em pixels (padrão 20.0 px).
+        allow_reversed: Se True, também compara contra a ordem invertida (180°),
+            evitando falsos negativos quando o detector monocular inicia pelo canto oposto.
 
     Returns:
         Optional[int]: Índice da captura similar mais próxima, ou None se diversificada.
@@ -830,16 +1337,69 @@ def check_pose_similarity(
     if not existing_corners_list:
         return None
 
-    pts_new = new_corners.reshape(-1, 2)
+    best_idx: Optional[int] = None
+    best_dist = float("inf")
     for idx, existing in enumerate(existing_corners_list):
-        pts_exist = existing.reshape(-1, 2)
-        if len(pts_new) != len(pts_exist):
-            continue
-        dist_mean = float(np.mean(np.linalg.norm(pts_new - pts_exist, axis=1)))
-        if dist_mean < threshold_px:
-            return idx
+        dist_mean = compute_pose_distance_px(
+            new_corners,
+            existing,
+            allow_reversed=allow_reversed,
+        )
+        if dist_mean < threshold_px and dist_mean < best_dist:
+            best_dist = dist_mean
+            best_idx = idx
 
-    return None
+    return best_idx
+
+
+def compute_corner_coverage(
+    corners_list: Sequence[np.ndarray],
+    image_size: Tuple[int, int],
+    grid_cols: int = 8,
+    grid_rows: int = 6,
+) -> Tuple[float, np.ndarray]:
+    """Calcula a cobertura espacial dos cantos detectados sobre uma grade regular da imagem.
+
+    Divide o plano da imagem em `grid_cols x grid_rows` células e verifica o percentual
+    de células visitadas por pelo menos um canto do tabuleiro.
+
+    Args:
+        corners_list: Sequência de arrays de cantos (N, 1, 2) ou (N, 2).
+        image_size: Resolução da imagem (largura, altura) em pixels.
+        grid_cols: Número de colunas da grade (padrão 8).
+        grid_rows: Número de linhas da grade (padrão 6).
+
+    Returns:
+        Tupla (coverage_pct, cell_counts), onde `coverage_pct` varia de 0.0 a 100.0 e
+        `cell_counts` possui shape (grid_rows, grid_cols) com dtype int32.
+    """
+    width, height = int(image_size[0]), int(image_size[1])
+    if width <= 0 or height <= 0:
+        raise CalibrationError(f"Resolução inválida para cálculo de cobertura: {image_size}")
+    if grid_cols <= 0 or grid_rows <= 0:
+        raise CalibrationError(f"Grade de cobertura inválida: ({grid_cols}, {grid_rows})")
+
+    cell_counts = np.zeros((grid_rows, grid_cols), dtype=np.int32)
+    if not corners_list:
+        return 0.0, cell_counts
+
+    cell_w = width / float(grid_cols)
+    cell_h = height / float(grid_rows)
+
+    for corners in corners_list:
+        pts = np.asarray(corners, dtype=np.float64).reshape(-1, 2)
+        if pts.size == 0:
+            continue
+        xs = np.clip(pts[:, 0], 0.0, width - 1e-6)
+        ys = np.clip(pts[:, 1], 0.0, height - 1e-6)
+        col_idxs = np.clip((xs / cell_w).astype(np.int32), 0, grid_cols - 1)
+        row_idxs = np.clip((ys / cell_h).astype(np.int32), 0, grid_rows - 1)
+        np.add.at(cell_counts, (row_idxs, col_idxs), 1)
+
+    covered = int(np.count_nonzero(cell_counts > 0))
+    total_cells = grid_cols * grid_rows
+    coverage_pct = 100.0 * covered / float(total_cells)
+    return float(coverage_pct), cell_counts
 
 
 # ============================================================================
@@ -1086,6 +1646,436 @@ def compute_monocular_residuals_with_pnp(
     return global_rms, per_view
 
 
+def calibrate_intrinsics_from_corners(
+    image_ids: Sequence[str],
+    corners_list: Sequence[np.ndarray],
+    image_size: Tuple[int, int],
+    config: Optional[ChessboardConfig] = None,
+    camera_id: str = "left",
+    holdout_fraction: float = 0.2,
+    seed: int = 42,
+    focus_note: str = "",
+    device_description: str = "",
+    similarity_threshold_px: float = 20.0,
+    coverage_grid: Tuple[int, int] = (8, 6),
+    discarded_no_detection: Optional[Sequence[str]] = None,
+) -> IntrinsicsCalibration:
+    """Executa calibração intrínseca independente a partir de cantos já detectados.
+
+    Fluxo:
+    1. Filtra poses quase duplicadas via `check_pose_similarity` e registra descartes.
+    2. Separa conjunto holdout ANTES do ajuste usando semente aleatória fixa (`seed`).
+    3. Ajusta K e D exclusivamente no conjunto de treino via `cv2.calibrateCameraExtended`
+       (com fallback para `cv2.calibrateCamera` caso indisponível).
+    4. Avalia o conjunto holdout com `cv2.solvePnP` mantendo K e D fixos (sem reotimização).
+    5. Calcula cobertura espacial em grade (`coverage_grid`) sobre o conjunto de treino
+       e diagnósticos geométricos (deslocamento do ponto principal, razão fx/fy, incertezas).
+
+    Args:
+        image_ids: Identificadores das imagens válidas com cantos detectados.
+        corners_list: Lista de cantos 2D correspondentes (shape (N, 1, 2) ou (N, 2)).
+        image_size: Resolução das imagens (largura, altura) em pixels.
+        config: Configuração do tabuleiro de xadrez. Se None, usa padrão (9x6, 24 mm).
+        camera_id: Identificador da câmera ('left' ou 'right').
+        holdout_fraction: Fração de poses válidas reservadas para holdout (0.0 a < 1.0).
+        seed: Semente fixa para separação reprodutível de holdout.
+        focus_note: Nota livre sobre a configuração de foco durante a captura.
+        device_description: Descrição livre do dispositivo de captura.
+        similarity_threshold_px: Limiar em pixels para descartar poses quase duplicadas.
+        coverage_grid: Dimensões (colunas, linhas) da grade de cobertura espacial.
+        discarded_no_detection: Lista opcional de IDs descartados na etapa de detecção.
+
+    Returns:
+        IntrinsicsCalibration: Estrutura completa persistível em .npz sem pickle.
+
+    Raises:
+        CalibrationError: Se parâmetros forem inválidos ou o OpenCV falhar.
+        InsufficientPairsError: Se restarem menos de 3 poses para o conjunto de ajuste.
+    """
+    if camera_id not in VALID_CAMERA_IDS:
+        raise CalibrationError(
+            f"camera_id inválido: {camera_id!r}. Utilize 'left' ou 'right'."
+        )
+    if not (0.0 <= holdout_fraction < 1.0):
+        raise CalibrationError(
+            f"holdout_fraction deve estar no intervalo [0.0, 1.0), recebido: {holdout_fraction}"
+        )
+    if len(image_ids) != len(corners_list):
+        raise CalibrationError(
+            f"image_ids ({len(image_ids)}) e corners_list ({len(corners_list)}) têm tamanhos distintos."
+        )
+
+    if config is None:
+        config = ChessboardConfig()
+
+    no_det_list = [str(x) for x in (discarded_no_detection or [])]
+
+    # 1. Filtro de poses quase duplicadas (reutilizando check_pose_similarity)
+    kept_ids: List[str] = []
+    kept_corners: List[np.ndarray] = []
+    discarded_duplicates: List[Dict[str, Any]] = []
+
+    for img_id, raw_corners in zip(image_ids, corners_list):
+        corners_arr = np.asarray(raw_corners, dtype=np.float32).reshape(-1, 1, 2)
+        if len(corners_arr) != config.total_corners:
+            no_det_list.append(str(img_id))
+            continue
+
+        sim_idx: Optional[int] = None
+        if similarity_threshold_px > 0.0 and kept_corners:
+            sim_idx = check_pose_similarity(
+                corners_arr,
+                kept_corners,
+                threshold_px=similarity_threshold_px,
+                allow_reversed=True,
+            )
+
+        if sim_idx is not None:
+            dist_px = compute_pose_distance_px(
+                corners_arr, kept_corners[sim_idx], allow_reversed=True
+            )
+            discarded_duplicates.append(
+                {
+                    "image_id": str(img_id),
+                    "similar_to": kept_ids[sim_idx],
+                    "mean_dist_px": float(dist_px),
+                }
+            )
+            logger.info(
+                "[%s] Pose quase duplicada descartada: %s (semelhante a %s, dist=%.2f px < %.1f px)",
+                camera_id,
+                img_id,
+                kept_ids[sim_idx],
+                dist_px,
+                similarity_threshold_px,
+            )
+            continue
+
+        kept_ids.append(str(img_id))
+        kept_corners.append(corners_arr)
+
+    total_kept = len(kept_ids)
+    if total_kept < 3:
+        raise InsufficientPairsError(
+            f"Poses insuficientes para calibrar câmera {camera_id} após filtragem: "
+            f"{total_kept} válidas (mínimo 3; sem detecção={len(no_det_list)}, "
+            f"duplicadas={len(discarded_duplicates)})."
+        )
+
+    # 2. Separação aleatória do holdout ANTES do ajuste (seed fixa)
+    holdout_indices: List[int] = []
+    if holdout_fraction > 0.0 and total_kept >= 4:
+        n_holdout = int(round(total_kept * holdout_fraction))
+        n_holdout = max(1, min(n_holdout, total_kept - 3))
+        rng = np.random.default_rng(int(seed))
+        chosen = sorted(rng.choice(total_kept, size=n_holdout, replace=False).tolist())
+        holdout_indices = chosen
+
+    holdout_set = set(holdout_indices)
+    train_indices = [i for i in range(total_kept) if i not in holdout_set]
+
+    if len(train_indices) < 3:
+        raise InsufficientPairsError(
+            f"Conjunto de ajuste da câmera {camera_id} ficou com apenas {len(train_indices)} poses "
+            "(mínimo 3)."
+        )
+
+    objp = config.generate_object_points()
+    train_ids = [kept_ids[i] for i in train_indices]
+    train_corners = [kept_corners[i] for i in train_indices]
+    train_obj = [objp.copy() for _ in train_indices]
+
+    holdout_ids = [kept_ids[i] for i in holdout_indices]
+    holdout_corners = [kept_corners[i] for i in holdout_indices]
+    holdout_obj = [objp.copy() for _ in holdout_indices]
+
+    # 3. Ajuste monocular exclusivo no conjunto de treino
+    criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 100, 1e-5)
+    std_dev_intrinsics: Optional[np.ndarray] = None
+
+    try:
+        if hasattr(cv2, "calibrateCameraExtended"):
+            (
+                ret_rms,
+                K,
+                D,
+                rvecs,
+                tvecs,
+                std_int,
+                _std_ext,
+                _per_view_ext,
+            ) = cv2.calibrateCameraExtended(
+                objectPoints=train_obj,
+                imagePoints=train_corners,
+                imageSize=image_size,
+                cameraMatrix=None,
+                distCoeffs=None,
+                criteria=criteria,
+            )
+            std_dev_intrinsics = np.asarray(std_int, dtype=np.float64).ravel()
+        else:
+            ret_rms, K, D, rvecs, tvecs = cv2.calibrateCamera(
+                objectPoints=train_obj,
+                imagePoints=train_corners,
+                imageSize=image_size,
+                cameraMatrix=None,
+                distCoeffs=None,
+                criteria=criteria,
+            )
+    except Exception as exc:
+        raise CalibrationError(
+            f"Falha na calibração intrínseca independente da câmera {camera_id}: {exc}"
+        ) from exc
+
+    K = np.asarray(K, dtype=np.float64)
+    D = np.asarray(D, dtype=np.float64)
+
+    # Erro RMS individual por imagem no treino
+    per_view_errors: List[float] = []
+    for i in range(len(train_obj)):
+        proj_pts, _ = cv2.projectPoints(train_obj[i], rvecs[i], tvecs[i], K, D)
+        pts_actual = train_corners[i].reshape(-1, 2)
+        pts_proj = proj_pts.reshape(-1, 2)
+        err_sq = float(np.sum((pts_actual - pts_proj) ** 2))
+        per_view_errors.append(float(np.sqrt(err_sq / len(pts_actual))))
+
+    # 4. Avaliação no holdout via solvePnP com K e D estritamente fixos
+    holdout_rms: Optional[float] = None
+    holdout_per_view_errors: List[float] = []
+    if holdout_ids:
+        holdout_rms, holdout_per_view_errors = compute_monocular_residuals_with_pnp(
+            holdout_obj, holdout_corners, K, D
+        )
+
+    # 5. Cobertura espacial na grade (somente conjunto de ajuste)
+    coverage_pct, cell_counts = compute_corner_coverage(
+        train_corners,
+        image_size=image_size,
+        grid_cols=int(coverage_grid[0]),
+        grid_rows=int(coverage_grid[1]),
+    )
+
+    # 6. Diagnósticos de condicionamento
+    fx, fy = float(K[0, 0]), float(K[1, 1])
+    cx, cy = float(K[0, 2]), float(K[1, 2])
+    dx = cx - (image_size[0] / 2.0)
+    dy = cy - (image_size[1] / 2.0)
+    offset_norm = float(np.hypot(dx, dy))
+    fx_fy_ratio = float(fx / fy) if fy != 0.0 else float("nan")
+
+    logger.info(
+        "Intrínsecos independentes [%s]: treino=%d, holdout=%d, descartes=(sem_det=%d, dup=%d), "
+        "RMS treino=%.4f px, RMS holdout=%s, cobertura=%.1f%%, fx=%.1f, fy=%.1f, cx=%.1f, cy=%.1f",
+        camera_id,
+        len(train_ids),
+        len(holdout_ids),
+        len(no_det_list),
+        len(discarded_duplicates),
+        float(ret_rms),
+        f"{holdout_rms:.4f} px" if holdout_rms is not None else "N/A",
+        coverage_pct,
+        fx,
+        fy,
+        cx,
+        cy,
+    )
+
+    return IntrinsicsCalibration(
+        camera_id=camera_id,
+        device_description=device_description,
+        image_size=(int(image_size[0]), int(image_size[1])),
+        K=K,
+        D=D,
+        rms=float(ret_rms),
+        per_view_errors=per_view_errors,
+        image_ids=train_ids,
+        holdout_image_ids=holdout_ids,
+        holdout_rms=holdout_rms,
+        holdout_per_view_errors=holdout_per_view_errors,
+        chessboard_config=config,
+        focus_note=focus_note,
+        coverage_pct=coverage_pct,
+        storage_version=INTRINSICS_STORAGE_VERSION,
+        coverage_grid=(int(coverage_grid[0]), int(coverage_grid[1])),
+        coverage_cell_counts=cell_counts,
+        principal_point_offset_px=(float(dx), float(dy)),
+        principal_point_offset_norm_px=offset_norm,
+        fx_fy_ratio=fx_fy_ratio,
+        std_deviations_intrinsics=std_dev_intrinsics,
+        discarded_no_detection=no_det_list,
+        discarded_duplicates=discarded_duplicates,
+        seed=int(seed),
+        holdout_fraction=float(holdout_fraction),
+        similarity_threshold_px=float(similarity_threshold_px),
+    )
+
+
+def calibrate_intrinsics(
+    image_paths: Sequence[Union[str, Path]],
+    config: Optional[ChessboardConfig] = None,
+    camera_id: str = "left",
+    holdout_fraction: float = 0.2,
+    seed: int = 42,
+    focus_note: str = "",
+    device_description: str = "",
+    similarity_threshold_px: float = 20.0,
+    coverage_grid: Tuple[int, int] = (8, 6),
+    prefer_sb: bool = True,
+) -> IntrinsicsCalibration:
+    """Executa calibração intrínseca independente a partir de arquivos de imagem em disco.
+
+    Detecta os cantos do tabuleiro com `detect_corners`, descarta imagens sem detecção
+    ou poses quase duplicadas, separa um conjunto holdout aleatório (com seed fixa)
+    antes do ajuste, estima K e D no conjunto de ajuste, avalia o holdout com solvePnP
+    mantendo K e D fixos e calcula cobertura espacial e diagnósticos.
+
+    Args:
+        image_paths: Sequência de caminhos de imagens da câmera individual.
+        config: Configuração do tabuleiro (padrão 9x6, 24 mm).
+        camera_id: Identificador da câmera ('left' ou 'right').
+        holdout_fraction: Fração de imagens válidas reservada para holdout (padrão 0.2).
+        seed: Semente fixa para separação reprodutível de holdout.
+        focus_note: Nota livre informada pelo usuário sobre o estado do foco.
+        device_description: Descrição livre do dispositivo de captura.
+        similarity_threshold_px: Limiar em pixels para descarte de poses quase duplicadas.
+        coverage_grid: Dimensões (colunas, linhas) da grade de cobertura espacial (padrão 8x6).
+        prefer_sb: Se True, prioriza findChessboardCornersSB na detecção de cantos.
+
+    Returns:
+        IntrinsicsCalibration: Parâmetros intrínsecos, métricas de holdout e diagnósticos.
+
+    Raises:
+        CalibrationError: Se houver incompatibilidade de resolução ou erro de calibração.
+        InsufficientPairsError: Se não houver imagens válidas suficientes (>= 3 no treino).
+    """
+    if config is None:
+        config = ChessboardConfig()
+
+    if not image_paths:
+        raise InsufficientPairsError(
+            f"Nenhuma imagem fornecida para calibração intrínseca da câmera {camera_id}."
+        )
+
+    detected_ids: List[str] = []
+    detected_corners: List[np.ndarray] = []
+    discarded_no_detection: List[str] = []
+    image_size: Optional[Tuple[int, int]] = None
+
+    for raw_path in image_paths:
+        path = Path(raw_path)
+        img_id = path.stem
+        img = cv2.imread(str(path))
+        if img is None:
+            logger.warning("[%s] Falha ao ler imagem %s; descartando.", camera_id, path)
+            discarded_no_detection.append(img_id)
+            continue
+
+        cur_size = (int(img.shape[1]), int(img.shape[0]))
+        if image_size is None:
+            image_size = cur_size
+        elif cur_size != image_size:
+            raise CalibrationError(
+                f"Resolução incompatível na imagem {path.name}: {cur_size} vs esperado {image_size}."
+            )
+
+        det = detect_corners(img, config=config, prefer_sb=prefer_sb, annotate=False)
+        if not det.found or det.corners is None:
+            logger.info("[%s] Tabuleiro não detectado em %s; descartando.", camera_id, path.name)
+            discarded_no_detection.append(img_id)
+            continue
+
+        detected_ids.append(img_id)
+        detected_corners.append(det.corners)
+
+    if image_size is None or len(detected_ids) < 3:
+        raise InsufficientPairsError(
+            f"Detecções válidas insuficientes para câmera {camera_id}: "
+            f"{len(detected_ids)} detectadas de {len(image_paths)} imagens "
+            f"(sem detecção: {len(discarded_no_detection)})."
+        )
+
+    return calibrate_intrinsics_from_corners(
+        image_ids=detected_ids,
+        corners_list=detected_corners,
+        image_size=image_size,
+        config=config,
+        camera_id=camera_id,
+        holdout_fraction=holdout_fraction,
+        seed=seed,
+        focus_note=focus_note,
+        device_description=device_description,
+        similarity_threshold_px=similarity_threshold_px,
+        coverage_grid=coverage_grid,
+        discarded_no_detection=discarded_no_detection,
+    )
+
+
+def _solve_pnp_poses(
+    object_points: Sequence[np.ndarray],
+    image_points: Sequence[np.ndarray],
+    camera_matrix: np.ndarray,
+    dist_coeffs: np.ndarray,
+) -> Tuple[List[np.ndarray], List[np.ndarray]]:
+    """Estima rvecs e tvecs por vista via solvePnP mantendo K e D fixos."""
+    rvecs: List[np.ndarray] = []
+    tvecs: List[np.ndarray] = []
+    for objp, imgp in zip(object_points, image_points):
+        pts_2d = imgp.reshape(-1, 2)
+        success, rvec, tvec = cv2.solvePnP(
+            objp,
+            pts_2d,
+            camera_matrix,
+            dist_coeffs,
+            flags=cv2.SOLVEPNP_ITERATIVE,
+        )
+        if success:
+            rvecs.append(rvec)
+            tvecs.append(tvec)
+    return rvecs, tvecs
+
+
+def _validate_external_intrinsics(
+    intrinsics: IntrinsicsCalibration,
+    expected_camera_id: str,
+    image_size: Tuple[int, int],
+    chessboard_config: ChessboardConfig,
+) -> None:
+    """Valida compatibilidade de câmera, resolução e tabuleiro de intrínsecos externos."""
+    if intrinsics.camera_id != expected_camera_id:
+        raise CalibrationError(
+            f"Intrínsecos fornecidos para câmera '{expected_camera_id}' pertencem à câmera "
+            f"'{intrinsics.camera_id}' (arquivo: {intrinsics.source_path or 'em memória'})."
+        )
+
+    if tuple(intrinsics.image_size) != (int(image_size[0]), int(image_size[1])):
+        raise CalibrationError(
+            f"Resolução incompatível nos intrínsecos da câmera '{expected_camera_id}': "
+            f"intrínsecos={intrinsics.image_size} vs pares estéreo={image_size}."
+        )
+
+    ext_cfg = intrinsics.chessboard_config
+    if (
+        ext_cfg.columns != chessboard_config.columns
+        or ext_cfg.rows != chessboard_config.rows
+        or abs(ext_cfg.square_size_x - chessboard_config.square_size_x) > 1e-6
+        or abs(ext_cfg.square_size_y - chessboard_config.square_size_y) > 1e-6
+    ):
+        raise CalibrationError(
+            f"Configuração do tabuleiro incompatível nos intrínsecos da câmera '{expected_camera_id}': "
+            f"intrínsecos=({ext_cfg.columns}x{ext_cfg.rows}, "
+            f"{ext_cfg.square_size_x * 1000:.2f}x{ext_cfg.square_size_y * 1000:.2f} mm) vs "
+            f"pares estéreo=({chessboard_config.columns}x{chessboard_config.rows}, "
+            f"{chessboard_config.square_size_x * 1000:.2f}x{chessboard_config.square_size_y * 1000:.2f} mm)."
+        )
+
+
+def _format_intrinsics_ref(intrinsics: IntrinsicsCalibration) -> str:
+    """Gera referência textual rastreável para um IntrinsicsCalibration."""
+    if intrinsics.source_path:
+        return str(intrinsics.source_path)
+    return f"in_memory:{intrinsics.camera_id}:{intrinsics.created_at}"
+
+
 def calibrate_stereo_system(
     object_points: List[np.ndarray],
     image_points_left: List[np.ndarray],
@@ -1094,19 +2084,21 @@ def calibrate_stereo_system(
     chessboard_config: Optional[ChessboardConfig] = None,
     pair_ids: Optional[List[str]] = None,
     fix_intrinsic: bool = True,
+    left_intrinsics: Optional[IntrinsicsCalibration] = None,
+    right_intrinsics: Optional[IntrinsicsCalibration] = None,
 ) -> StereoCalibrationResult:
-    """Executa a calibração completa individual e estéreo das duas câmeras.
+    """Executa a calibração estéreo (com intrínsecos independentes ou modo legado).
 
     Fluxo:
-    1. Calibra a câmera esquerda individualmente com cv2.calibrateCamera.
-    2. Calibra a câmera direita individualmente com cv2.calibrateCamera.
-    3. Executa cv2.stereoCalibrate aproveitando os intrínsecos estimados
-       (CALIB_FIX_INTRINSIC por padrão, ou reotimizando-os conjuntamente se fix_intrinsic=False).
-    4. Se os intrínsecos forem reotimizados, preserva os RMS monoculares iniciais e
-       recalcula resíduos monoculares estritamente coerentes com as matrizes finais via solvePnP.
-    5. Calcula métricas físicas de baseline (norma de T em m e cm).
-    6. Avalia os erros epipolares ponto-linha corrigidos via desdistorção (P=K)
-       e calcula estatísticas completas (média, mediana, p95, máx).
+    - Modo independente (`left_intrinsics` e `right_intrinsics` fornecidos):
+      1. Valida compatibilidade de `camera_id`, `image_size` e `chessboard_config`.
+      2. Mantém K e D estritamente fixos (`CALIB_FIX_INTRINSIC`) em `cv2.stereoCalibrate`.
+      3. Calcula métricas monoculares nos pares estéreo via `compute_monocular_residuals_with_pnp`.
+      4. Registra `intrinsics_source="independent"` e referências aos intrínsecos usados.
+    - Modo legado (`left_intrinsics=None` e `right_intrinsics=None`):
+      1. Calibra cada câmera individualmente sobre os próprios pares estéreo com `calibrate_single_camera`.
+      2. Executa `cv2.stereoCalibrate` (`CALIB_FIX_INTRINSIC` se `fix_intrinsic=True`, ou conjunta).
+      3. Registra `intrinsics_source="from_stereo_pairs"`, preservando exatamente os resultados legados.
 
     Args:
         object_points: Lista de coordenadas físicas 3D (shape (N, 3), metros).
@@ -1116,13 +2108,16 @@ def calibrate_stereo_system(
         chessboard_config: Configuração física do tabuleiro de xadrez.
         pair_ids: Identificadores correspondentes dos pares de imagens.
         fix_intrinsic: Se True, fixa os intrínsecos durante a calibração estéreo.
+            Com intrínsecos externos fornecidos, deve ser True.
+        left_intrinsics: Calibração intrínseca independente opcional da câmera esquerda.
+        right_intrinsics: Calibração intrínseca independente opcional da câmera direita.
 
     Returns:
         StereoCalibrationResult: Resultado completo consolidado.
 
     Raises:
         InsufficientPairsError: Se houver menos de 3 pares.
-        CalibrationError: Se a rotina do OpenCV falhar.
+        CalibrationError: Se houver incompatibilidade nos intrínsecos ou falha do OpenCV.
     """
     if len(object_points) < 3:
         raise InsufficientPairsError(
@@ -1136,27 +2131,106 @@ def calibrate_stereo_system(
     if pair_ids is None:
         pair_ids = [f"pair_{i:03d}" for i in range(len(object_points))]
 
-    # 1. Calibração individual esquerda (Zhang)
-    logger.info("Executando calibração individual da Câmera Esquerda...")
-    left_calib = calibrate_single_camera(
-        object_points, image_points_left, image_size, camera_id="left"
-    )
+    has_left_ext = left_intrinsics is not None
+    has_right_ext = right_intrinsics is not None
+    if has_left_ext != has_right_ext:
+        raise CalibrationError(
+            "Forneça ambos 'left_intrinsics' e 'right_intrinsics' para calibração com intrínsecos "
+            "independentes, ou omita ambos para o modo legado."
+        )
 
-    # 2. Calibração individual direita (Zhang)
-    logger.info("Executando calibração individual da Câmera Direita...")
-    right_calib = calibrate_single_camera(
-        object_points, image_points_right, image_size, camera_id="right"
-    )
+    use_independent = has_left_ext and has_right_ext
 
-    initial_left_rms = left_calib.rms
-    initial_right_rms = right_calib.rms
+    if use_independent:
+        assert left_intrinsics is not None and right_intrinsics is not None
+        if not fix_intrinsic:
+            raise CalibrationError(
+                "Quando 'left_intrinsics' e 'right_intrinsics' são fornecidos, os intrínsecos "
+                "devem permanecer fixos (fix_intrinsic=True / CALIB_FIX_INTRINSIC)."
+            )
+
+        _validate_external_intrinsics(left_intrinsics, "left", image_size, chessboard_config)
+        _validate_external_intrinsics(right_intrinsics, "right", image_size, chessboard_config)
+
+        K_left_in = left_intrinsics.K.astype(np.float64).copy()
+        D_left_in = left_intrinsics.D.astype(np.float64).copy()
+        K_right_in = right_intrinsics.K.astype(np.float64).copy()
+        D_right_in = right_intrinsics.D.astype(np.float64).copy()
+
+        logger.info(
+            "Usando intrínsecos independentes externos (CALIB_FIX_INTRINSIC): left=%s, right=%s",
+            _format_intrinsics_ref(left_intrinsics),
+            _format_intrinsics_ref(right_intrinsics),
+        )
+
+        # Métricas monoculares nos pares estéreo via solvePnP (K/D estritamente fixos)
+        rms_l_pnp, per_view_l_pnp = compute_monocular_residuals_with_pnp(
+            object_points, image_points_left, K_left_in, D_left_in
+        )
+        rms_r_pnp, per_view_r_pnp = compute_monocular_residuals_with_pnp(
+            object_points, image_points_right, K_right_in, D_right_in
+        )
+        rvecs_l, tvecs_l = _solve_pnp_poses(object_points, image_points_left, K_left_in, D_left_in)
+        rvecs_r, tvecs_r = _solve_pnp_poses(object_points, image_points_right, K_right_in, D_right_in)
+
+        mean_l_pnp = float(np.nanmean(per_view_l_pnp)) if per_view_l_pnp else 0.0
+        mean_r_pnp = float(np.nanmean(per_view_r_pnp)) if per_view_r_pnp else 0.0
+
+        left_calib = CameraCalibrationResult(
+            camera_id="left",
+            rms=rms_l_pnp,
+            camera_matrix=K_left_in,
+            dist_coeffs=D_left_in,
+            rvecs=rvecs_l,
+            tvecs=tvecs_l,
+            per_view_reprojection_errors=per_view_l_pnp,
+            mean_reprojection_error=mean_l_pnp,
+        )
+        right_calib = CameraCalibrationResult(
+            camera_id="right",
+            rms=rms_r_pnp,
+            camera_matrix=K_right_in,
+            dist_coeffs=D_right_in,
+            rvecs=rvecs_r,
+            tvecs=tvecs_r,
+            per_view_reprojection_errors=per_view_r_pnp,
+            mean_reprojection_error=mean_r_pnp,
+        )
+        initial_left_rms = left_intrinsics.rms
+        initial_right_rms = right_intrinsics.rms
+        intrinsics_source = INTRINSICS_SOURCE_INDEPENDENT
+        left_intrinsics_ref = _format_intrinsics_ref(left_intrinsics)
+        right_intrinsics_ref = _format_intrinsics_ref(right_intrinsics)
+    else:
+        # 1. Calibração individual esquerda (Zhang — modo legado sobre pares estéreo)
+        logger.info("Executando calibração individual da Câmera Esquerda...")
+        left_calib = calibrate_single_camera(
+            object_points, image_points_left, image_size, camera_id="left"
+        )
+
+        # 2. Calibração individual direita (Zhang — modo legado sobre pares estéreo)
+        logger.info("Executando calibração individual da Câmera Direita...")
+        right_calib = calibrate_single_camera(
+            object_points, image_points_right, image_size, camera_id="right"
+        )
+
+        initial_left_rms = left_calib.rms
+        initial_right_rms = right_calib.rms
+        intrinsics_source = INTRINSICS_SOURCE_FROM_STEREO
+        left_intrinsics_ref = ""
+        right_intrinsics_ref = ""
 
     # 3. Calibração estéreo
-    logger.info("Executando cv2.stereoCalibrate (fix_intrinsic=%s)...", fix_intrinsic)
+    effective_fix_intrinsic = True if use_independent else fix_intrinsic
+    logger.info(
+        "Executando cv2.stereoCalibrate (fix_intrinsic=%s, intrinsics_source=%s)...",
+        effective_fix_intrinsic,
+        intrinsics_source,
+    )
     criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 100, 1e-5)
 
     flags = 0
-    if fix_intrinsic:
+    if effective_fix_intrinsic:
         flags |= cv2.CALIB_FIX_INTRINSIC
 
     try:
@@ -1186,7 +2260,7 @@ def calibrate_stereo_system(
         raise CalibrationError(f"Falha na calibração estéreo: {exc}") from exc
 
     # Atualiza matrizes caso não tenham sido fixadas e recalcula métricas monoculares coerentes
-    reopt = not fix_intrinsic
+    reopt = not effective_fix_intrinsic
     if reopt:
         logger.info("Intrínsecos reotimizados conjuntamente. Recalculando resíduos monoculares coerentes...")
         left_calib.camera_matrix = K_left_opt
@@ -1224,12 +2298,13 @@ def calibrate_stereo_system(
 
     logger.info(
         "Calibração estéreo concluída: RMS=%.4f px, Baseline=%.2f cm, "
-        "Erro Epipolar Médio=%.4f px (Mediana=%.4f px, Max=%.4f px)",
+        "Erro Epipolar Médio=%.4f px (Mediana=%.4f px, Max=%.4f px, origem=%s)",
         ret_stereo_rms,
         baseline_cm,
         mean_epi,
         stats_epi["median"],
         stats_epi["max"],
+        intrinsics_source,
     )
 
     return StereoCalibrationResult(
@@ -1253,9 +2328,12 @@ def calibrate_stereo_system(
         num_pairs=len(object_points),
         pair_ids=pair_ids,
         reoptimized_intrinsics=reopt,
-        initial_left_rms=initial_left_rms if reopt else None,
-        initial_right_rms=initial_right_rms if reopt else None,
+        initial_left_rms=initial_left_rms if (reopt or use_independent) else None,
+        initial_right_rms=initial_right_rms if (reopt or use_independent) else None,
         storage_version=CALIBRATION_STORAGE_VERSION,
+        intrinsics_source=intrinsics_source,
+        left_intrinsics_ref=left_intrinsics_ref,
+        right_intrinsics_ref=right_intrinsics_ref,
     )
 
 
