@@ -520,7 +520,7 @@ def main() -> None:
         "issue": "#5 - Bounding Box 3D e estimativa de dimensoes",
         "disclaimer": (
             "Resultados gerados offline com cenarios SINTETICOS controlados e diagnostico geometrico auxiliar. "
-            "NAO comprovam precisao dimensional fisica da bancada definitiva (Issue #8)."
+            "NAO comprovam precisao dimensional fisica da bancada real."
         ),
         "scenarios": {},
     }

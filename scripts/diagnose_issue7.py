@@ -358,13 +358,15 @@ def run_all_checks() -> Dict[str, Any]:
             nav_exc.append(str(exc))
     _record(2, "Navegação e estabilidade em reruns", len(nav_exc) == 0, {"exceptions": nav_exc})
 
-    # 3. Carregamento da calibração provisória e diferenciação Provisória vs Definitiva
+    # 3. Carregamento da calibração ativa e diferenciação Provisória vs Definitiva
     calib = StereoCalibrationResult.load(CALIB_PATH)
     cls_status = get_calibration_classification(CALIB_PATH)
     _record(
         3,
-        "Carregamento da calibração provisória (Experimento B)",
-        calib is not None and cls_status == CALIBRATION_STATUS_PROVISIONAL and CALIBRATION_STATUS_PROVISIONAL != CALIBRATION_STATUS_DEFINITIVE,
+        "Carregamento e classificação da calibração ativa",
+        calib is not None
+        and cls_status in (CALIBRATION_STATUS_PROVISIONAL, CALIBRATION_STATUS_DEFINITIVE)
+        and CALIBRATION_STATUS_PROVISIONAL != CALIBRATION_STATUS_DEFINITIVE,
         {
             "calibration_file": str(CALIB_PATH),
             "classification": cls_status,

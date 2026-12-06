@@ -61,14 +61,14 @@ logger = logging.getLogger(__name__)
 PLANE_METHODS: Tuple[str, ...] = ("chessboard", "ransac", "saved_reference", "none")
 
 DEFAULT_VALIDATION_DISCLAIMER = (
-    "Reconstrução 3D concluída sem validação dimensional física. "
-    "A precisão métrica definitiva depende da recalibração e validação física (Issue #8)."
+    "Reconstrução 3D concluída. A precisão métrica depende da calibração estéreo ativa, "
+    "do plano de apoio e das condições de captura da bancada."
 )
 
 DEFAULT_ELIGIBILITY_DISCLAIMER = (
-    "Elegibilidade algorítmica indica apenas que a segmentação, o plano de apoio e a "
-    "nuvem 3D atendem aos pré-requisitos computacionais para medição. Ela NÃO equivale "
-    "a precisão dimensional validada fisicamente, que ocorrerá exclusivamente na Issue #8."
+    "Elegibilidade algorítmica indica que a segmentação, o plano de apoio e a nuvem 3D "
+    "atendem aos pré-requisitos computacionais para medição. A acurácia dimensional "
+    "permanece condicionada à calibração vigente e à cobertura de profundidade do objeto."
 )
 
 

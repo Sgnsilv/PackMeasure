@@ -234,5 +234,15 @@ data/captures/*
 data/calibration/*
 !data/calibration/.gitkeep
 
+# Saídas locais de diagnósticos, exportações e gravações
+data/diagnostics/*
+!data/diagnostics/.gitkeep
+
+data/exports/*
+!data/exports/.gitkeep
+
+data/recordings/*
+!data/recordings/.gitkeep
+
 # Arquivos temporários
 *.log

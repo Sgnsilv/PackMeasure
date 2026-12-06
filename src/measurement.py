@@ -119,13 +119,13 @@ BBOX_EDGE_ROLES: Dict[Tuple[int, int], str] = {
 
 DEFAULT_MEASUREMENT_DISCLAIMER: str = (
     "As dimensões estimadas refletem a extensão observada da nuvem 3D filtrada em relação ao "
-    "plano de apoio (volume delimitador, não volume físico real). A precisão dimensional física "
-    "ainda NÃO foi validada com a bancada definitiva (pendência exclusiva da Issue #8)."
+    "plano de apoio (volume delimitador 3D, não volume físico real). A precisão dimensional "
+    "depende da calibração estéreo ativa, do plano de apoio e da cobertura de profundidade na captura."
 )
 
 SYNTHETIC_MEASUREMENT_DISCLAIMER: str = (
     "Resultado obtido sobre cenário SINTÉTICO controlado para validação matemática e de integração. "
-    "NÃO representa evidência de precisão dimensional física do sistema PackMeasure (Issue #8)."
+    "NÃO representa evidência de precisão dimensional física em bancada real."
 )
 
 
