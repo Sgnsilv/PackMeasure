@@ -14,6 +14,10 @@ Permite:
 
 Uso:
     python scripts/diagnose_calibration.py --dataset data/calibration/pairs/
+    python scripts/diagnose_calibration.py --dataset data/calibration/pairs/ \\
+        --left-intrinsics data/calibration/intrinsics/left/intrinsics_left.npz \\
+        --right-intrinsics data/calibration/intrinsics/right/intrinsics_right.npz \\
+        --output data/calibration/stereo_calibration_independent.npz
     python scripts/diagnose_calibration.py --exclude calib_20261128_203439_790 calib_20261128_203445_306
     python scripts/diagnose_calibration.py --run-experiments
     python scripts/diagnose_calibration.py --compare data/calibration/experiment_*.npz
@@ -42,6 +46,7 @@ from src.calibration import (
     CameraCalibrationResult,
     ChessboardConfig,
     CornerDetectionResult,
+    IntrinsicsCalibration,
     StereoCalibrationResult,
     StereoCornerResult,
     calibrate_stereo_system,
@@ -179,6 +184,24 @@ def parse_arguments() -> argparse.Namespace:
         "--reoptimize-intrinsics",
         action="store_true",
         help="Permite reotimizar matrizes intrínsecas durante cv2.stereoCalibrate (fix_intrinsic=False).",
+    )
+    group_mode.add_argument(
+        "--left-intrinsics",
+        type=str,
+        default=None,
+        help=(
+            "Caminho do arquivo .npz de intrínsecos independentes da câmera esquerda "
+            "(requer também --right-intrinsics; usa CALIB_FIX_INTRINSIC)."
+        ),
+    )
+    group_mode.add_argument(
+        "--right-intrinsics",
+        type=str,
+        default=None,
+        help=(
+            "Caminho do arquivo .npz de intrínsecos independentes da câmera direita "
+            "(requer também --left-intrinsics; usa CALIB_FIX_INTRINSIC)."
+        ),
     )
     group_mode.add_argument(
         "--similarity-threshold",
@@ -333,6 +356,11 @@ def inspect_saved_calibration(filepath: Path, allow_legacy_pickle: bool = False)
     reopt_tag = "Sim (Intrínsecos reotimizados conjuntamente)" if calib.reoptimized_intrinsics else "Não (CALIB_FIX_INTRINSIC)"
 
     print(f"• Versão de Armazenamento: {calib.storage_version}")
+    print(f"• Origem dos Intrínsecos:  {calib.intrinsics_source}")
+    if calib.left_intrinsics_ref:
+        print(f"• Ref. Intrínsecos Esq.:   {calib.left_intrinsics_ref}")
+    if calib.right_intrinsics_ref:
+        print(f"• Ref. Intrínsecos Dir.:   {calib.right_intrinsics_ref}")
     print(f"• Método Erro Epipolar:    {method_tag}")
     print(f"• Otimização Conjunta:     {reopt_tag}")
     print(f"• Data da Calibração:      {calib.calibration_date}")
@@ -423,6 +451,7 @@ def compare_calibrations(filepaths: List[str], allow_legacy_pickle: bool = False
         return f"{label:<32} | " + " | ".join(f"{v:<16}" for v in vals)
 
     print(row("Versão do Formato", lambda r: r.storage_version))
+    print(row("Origem dos Intrínsecos", lambda r: r.intrinsics_source))
     print(row("Método Epipolar", lambda r: "Undistorted" if r.epipolar_method == "undistorted_pinhole" else "LEGADO"))
     print(row("Reotimizar Intrínsecos?", lambda r: "Sim (Conjunta)" if r.reoptimized_intrinsics else "Não (Fixos)"))
     print(row("Quantidade de Pares", lambda r: str(r.num_pairs)))
@@ -740,8 +769,35 @@ def run_diagnostics(args: argparse.Namespace) -> int:
     if image_size is None:
         return 1
 
+    # Validação prévia de intrínsecos externos (se fornecidos)
+    left_ext_intrinsics: Optional[IntrinsicsCalibration] = None
+    right_ext_intrinsics: Optional[IntrinsicsCalibration] = None
+    if bool(args.left_intrinsics) != bool(args.right_intrinsics):
+        logger.error(
+            "Forneça ambos --left-intrinsics e --right-intrinsics simultaneamente, ou omita ambos."
+        )
+        return 1
+    if args.left_intrinsics and args.right_intrinsics:
+        if args.reoptimize_intrinsics:
+            logger.error(
+                "Não é permitido combinar --reoptimize-intrinsics com --left-intrinsics/--right-intrinsics. "
+                "Com intrínsecos independentes, o estéreo usa estritamente CALIB_FIX_INTRINSIC."
+            )
+            return 1
+        try:
+            left_ext_intrinsics = IntrinsicsCalibration.load(args.left_intrinsics)
+            right_ext_intrinsics = IntrinsicsCalibration.load(args.right_intrinsics)
+        except Exception as exc:
+            logger.error("Falha ao carregar intrínsecos externos: %s", exc)
+            return 1
+
     # Executa a calibração
-    print(f"\nExecutando otimização matemática (reoptimize_intrinsics={args.reoptimize_intrinsics})...")
+    if left_ext_intrinsics is not None and right_ext_intrinsics is not None:
+        print("\nExecutando calibração estéreo com intrínsecos independentes (CALIB_FIX_INTRINSIC)...")
+        print(f"  - Intrínsecos Esq.: {args.left_intrinsics} (RMS treino={left_ext_intrinsics.rms:.4f} px)")
+        print(f"  - Intrínsecos Dir.: {args.right_intrinsics} (RMS treino={right_ext_intrinsics.rms:.4f} px)")
+    else:
+        print(f"\nExecutando otimização matemática (reoptimize_intrinsics={args.reoptimize_intrinsics})...")
     objp = cfg.generate_object_points()
     object_points_list = [objp.copy() for _ in range(len(valid_pair_ids))]
 
@@ -754,6 +810,8 @@ def run_diagnostics(args: argparse.Namespace) -> int:
             chessboard_config=cfg,
             pair_ids=valid_pair_ids,
             fix_intrinsic=not args.reoptimize_intrinsics,
+            left_intrinsics=left_ext_intrinsics,
+            right_intrinsics=right_ext_intrinsics,
         )
     except Exception as exc:
         logger.error("Erro durante o processo de calibração: %s", exc)
@@ -766,6 +824,7 @@ def run_diagnostics(args: argparse.Namespace) -> int:
     print("\n" + "=" * 80)
     print("MÉTRICAS DA CALIBRAÇÃO ESTIMADA")
     print("=" * 80)
+    print(f"• Origem dos Intrínsecos:  {calib_result.intrinsics_source}")
     print(f"• RMS Câmera Esquerda:     {calib_result.left_camera.rms:.4f} px")
     print(f"• RMS Câmera Direita:      {calib_result.right_camera.rms:.4f} px")
     print(f"• RMS Estéreo Total:       {calib_result.stereo_rms:.4f} px")

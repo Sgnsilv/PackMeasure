@@ -1180,7 +1180,8 @@ def _render_stage2_area_preparation(
                     if cam is not None and cam_active:
                         try:
                             bg_pair = cam.read(flush_buffer=True)
-                            _, _, pid = cam.save_pair(pair=bg_pair, directory=str(CAPTURES_DIR), prefix="bg")
+                            bg_left_path, _ = cam.save_pair(pair=bg_pair, directory=str(CAPTURES_DIR), prefix="bg")
+                            pid = bg_left_path.stem[:-5] if bg_left_path.stem.endswith("_left") else bg_left_path.stem
                             session.register_background_capture(bg_pair, pair_id=pid, is_offline=False)
                             st.session_state["active_pipeline_run"] = None
                             st.session_state["session_notice"] = f"Fundo vazio '{pid}' capturado e vinculado à sessão."
@@ -1263,7 +1264,8 @@ def _render_stage2_area_preparation(
                     if cam is not None and cam_active and calibration is not None:
                         try:
                             cb_pair = cam.read(flush_buffer=True)
-                            _, _, cb_pid = cam.save_pair(pair=cb_pair, directory=str(CAPTURES_DIR), prefix="plane_cb")
+                            cb_left_path, _ = cam.save_pair(pair=cb_pair, directory=str(CAPTURES_DIR), prefix="plane_cb")
+                            cb_pid = cb_left_path.stem[:-5] if cb_left_path.stem.endswith("_left") else cb_left_path.stem
                             maps, _ = StereoRectifier().get_maps(calibration, RectificationConfig())
                             p_res = estimate_plane_from_chessboard_pair(
                                 pair=cb_pair,
@@ -1860,7 +1862,11 @@ def _render_technical_details_expander(
                 with d3:
                     render_html(render_metric_card("Faixa P05–P95", f"{_fmt_pt_opt(ds.p05_px, 1)} – {_fmt_pt_opt(ds.p95_px, 1)} px", f"minD={disp_res.config.min_disparity} | numD={disp_res.config.num_disparities}"))
                 with d4:
-                    lrc_str = f"{format_ptbr_num(disp_res.lrc.pass_pct_of_valid, 1)}%" if disp_res.lrc is not None else "Desativado"
+                    lrc_str = (
+                        f"{format_ptbr_num(disp_res.lrc_result.consistent_ratio_pct, 1)}%"
+                        if disp_res.lrc_result is not None
+                        else "Desativado"
+                    )
                     render_html(render_metric_card("Consistência LRC", lrc_str, f"modo: {disp_res.resolved_mode_name}"))
 
         # 4. Profundidade
@@ -2227,7 +2233,8 @@ def render_measure_page() -> None:
             if cam is not None and cam_active:
                 try:
                     new_pair = cam.read(flush_buffer=True)
-                    _, _, saved_pid = cam.save_pair(pair=new_pair, directory=str(CAPTURES_DIR), prefix="meas")
+                    meas_left_path, _ = cam.save_pair(pair=new_pair, directory=str(CAPTURES_DIR), prefix="meas")
+                    saved_pid = meas_left_path.stem[:-5] if meas_left_path.stem.endswith("_left") else meas_left_path.stem
                     _clear_active_capture_and_results()
                     new_cap_id = generate_capture_id("live")
                     st.session_state["captured_pair"] = new_pair
