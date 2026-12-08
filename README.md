@@ -129,7 +129,7 @@ Os ensaios completos da bancada definitiva estão documentados em [`docs/relator
 
 - **Calibração intrínseca independente:** Esquerda com 51 imagens (`97,9%` de cobertura, holdout PnP `1,184 px`); Direita com 59 imagens (`100,0%` de cobertura, holdout PnP `1,206 px`).
 - **Calibração estéreo definitiva (`v3.0`, 21 pares rígidos):** RMS estéreo **`1,113 px`** (-25% vs. baseline legado) e erro epipolar médio **`0,518 px`** (-33,6%), com retificação **`mean|dy| = 0,19 px`**, plano de apoio **`RMSE = 0,31 mm`** e reconstrução 3D do tabuleiro com erro **`< 1 mm`**.
-- **Objetos reais medidos (1,48–1,96 s/medição):** 4 itens distintos (2 caixas retangulares + 1 objeto cilíndrico + 1 objeto não retangular/orgânico), incluindo medição aprovada sem alertas críticos (`50,9%` de cobertura, 8 octantes), com recomendações coerentes de Caixas **P** e **M**.
+- **Objetos reais medidos (0,72–0,99 s/medição):** 4 itens distintos (2 caixas retangulares + 1 objeto cilíndrico + 1 objeto não retangular/orgânico), incluindo medição aprovada sem alertas críticos (`50,9%` de cobertura, 8 octantes), com recomendações coerentes de Caixas **P** e **M**.
 - **Bloqueio seguro (*fail-safe*):** 100% dos cenários críticos testados (cobertura `< 20%` em objetos lisos/monocromáticos ou segmentação ambígua) bloquearam automaticamente a exibição de medidas e recomendações inválidas.
 
 ### Limitações Conhecidas
